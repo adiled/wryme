@@ -18,130 +18,18 @@ pub fn draw(f: &mut Frame, app: &mut App, input: &Input) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(area);
-    let (input_chunk, messages_chunk, status_chunk) = (chunks[0], chunks[1], chunks[2]);
+    let (messages_chunk, status_chunk) = (chunks[0], chunks[1]);
 
-    let prompt = "› ";
-    let (state, esc) = if app.in_flight {
-        if app.voice_is_active() {
-            ("streaming + speaking…", "esc quiet ")
-        } else {
-            ("streaming…", "esc interrupt ")
-        }
-    } else if app.voice_is_active() {
-        ("speaking…", "esc quiet ")
-    } else {
-        ("", "")
-    };
-    let label = if state.is_empty() {
-        " wme. ".to_string()
-    } else {
-        format!(" wme. {state} ")
-    };
-    let mut input_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(if app.in_flight {
-            Style::default().fg(Color::DarkGray)
-        } else {
-            Style::default().fg(app.accent)
-        })
-        .title(label)
-        .title(Line::from(format!(" {esc}^s settings ^c exit ")).right_aligned());
-    if let Some(tool) = inlined_tool(app) {
-        input_block = input_block.title_bottom(
-            Line::from(Span::styled(
-                format!(" {tool} "),
-                Style::default().fg(app.accent).add_modifier(Modifier::BOLD),
-            ))
-            .right_aligned(),
-        );
-    }
-
-    let inner = ratatui::layout::Rect {
-        x: input_chunk.x + 1,
-        y: input_chunk.y + 1,
-        width: input_chunk.width.saturating_sub(2),
-        height: input_chunk.height.saturating_sub(2),
-    };
-    let visible_width = (inner.width as usize).saturating_sub(prompt.len());
-    let h_scroll = input.scroll_offset(visible_width);
-
-    f.render_widget(
-        Paragraph::new(Line::from("")).block(input_block),
-        input_chunk,
-    );
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            prompt,
-            Style::default().fg(app.accent),
-        ))),
-        ratatui::layout::Rect {
-            x: inner.x,
-            y: inner.y,
-            width: prompt.len() as u16,
-            height: inner.height,
-        },
-    );
-    let text_area = ratatui::layout::Rect {
-        x: inner.x + prompt.len() as u16,
-        y: inner.y,
-        width: visible_width as u16,
-        height: inner.height,
-    };
-    f.render_widget(
-        Paragraph::new(Line::from(Span::raw(&input.text))).scroll((0, h_scroll as u16)),
-        text_area,
-    );
-
-    let cursor_x = text_area.x + input.display_col() - h_scroll as u16;
-    let cursor_y = text_area.y;
-    if cursor_x < text_area.x + text_area.width {
-        f.set_cursor_position(Position {
-            x: cursor_x,
-            y: cursor_y,
-        });
-    }
-
-    let mut lines: Vec<Line> = Vec::new();
     let msg_width = messages_chunk.width;
-    if !app.awaiting.is_empty() {
-        let phantom = Message {
-            role: Role::User,
-            content: app.awaiting.clone(),
-            images: Vec::new(),
-            guest: None,
-            brain: String::new(),
-            heart: String::new(),
-            streaming: false,
-            waiting: true,
-            timestamp: String::new(),
-            phase: Phase::Streaming,
-            current_tool: None,
-            turn_id: 0,
-            tool_events: Vec::new(),
-        };
-        push_message(&mut lines, &phantom, msg_width, app.accent, app.nametags, false);
-        lines.push(Line::from(""));
-    }
+    let (head, caret) = head_lines(app, input, msg_width);
+    let mut lines = head.clone();
     let live = thinking_turn(&app.messages);
     for msg in app.messages.iter().rev() {
         let thinking_live = live == Some(msg.turn_id);
         push_message(&mut lines, msg, msg_width, app.accent, app.nametags, thinking_live);
         lines.push(Line::from(""));
-    }
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "no messages yet. type above and hit Enter",
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        )));
     }
     let messages_para = Paragraph::new(Text::from(lines.clone()))
         .wrap(Wrap { trim: false })
@@ -150,7 +38,7 @@ pub fn draw(f: &mut Frame, app: &mut App, input: &Input) {
     let viewport_h = messages_chunk.height as usize;
     app.last_viewport_h = viewport_h;
     let total_rows = wrapped_row_count(&lines, messages_chunk.width);
-    let base = assistant_base(app, messages_chunk.width, viewport_h);
+    let base = assistant_base(app, &head, messages_chunk.width, viewport_h);
     app.page_base = base;
     let trigger = page_trigger(base, viewport_h);
     let n_pages = if total_rows == 0 || viewport_h == 0 {
@@ -187,6 +75,16 @@ pub fn draw(f: &mut Frame, app: &mut App, input: &Input) {
     let scroll_y = scroll_offset.min(u16::MAX as usize) as u16;
 
     f.render_widget(messages_para.scroll((scroll_y, 0)), messages_chunk);
+    if let Some((row, col)) = caret
+        && row >= scroll_offset
+        && row - scroll_offset < viewport_h
+        && col < messages_chunk.width
+    {
+        f.set_cursor_position(Position {
+            x: messages_chunk.x + col,
+            y: messages_chunk.y + (row - scroll_offset) as u16,
+        });
+    }
 
     let dot = " • ";
     let is_demo = app.active_shop.protocol == Protocol::Demo;
@@ -263,6 +161,17 @@ pub fn draw(f: &mut Frame, app: &mut App, input: &Input) {
                 ));
             }
         }
+    }
+    let esc = if app.voice_is_active() {
+        "esc quiet"
+    } else if app.in_flight {
+        "esc interrupt"
+    } else {
+        ""
+    };
+    if !esc.is_empty() {
+        pieces.push(Span::raw(dot));
+        pieces.push(Span::styled(esc, Style::default().fg(Color::DarkGray)));
     }
     pieces.push(Span::raw(dot));
     pieces.push(Span::styled(
@@ -539,7 +448,7 @@ fn push_message(
         Role::Assistant => Color::Magenta,
     };
     if nametags == crate::config::NametagMode::Inlined {
-        return push_message_inlined(out, msg, area_width, role_color, thinking_live);
+        return push_message_inlined(out, msg, area_width, role_color, accent, thinking_live);
     }
 
     let role_text = match (&msg.role, &msg.guest) {
@@ -713,19 +622,6 @@ fn blink_on() -> bool {
     ((crate::platform::unix_secs() * 2.0) as u64).is_multiple_of(2)
 }
 
-fn inlined_tool(app: &App) -> Option<&str> {
-    if app.nametags != crate::config::NametagMode::Inlined {
-        return None;
-    }
-    app.messages
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::Assistant && m.streaming)?
-        .current_tool
-        .as_deref()
-        .filter(|name| !crate::tools::is_hidden_tool(name))
-}
-
 fn thinking_turn(messages: &[Message]) -> Option<u64> {
     messages
         .iter()
@@ -739,13 +635,22 @@ fn push_message_inlined(
     msg: &Message,
     area_width: u16,
     role_color: Color,
+    accent: Color,
     thinking_live: bool,
 ) -> usize {
     let width = area_width as usize;
-    let right = if msg.waiting { "waiting…" } else { msg.timestamp.as_str() };
+    let dim = Style::default().fg(Color::DarkGray);
+    let tool = msg
+        .current_tool
+        .as_deref()
+        .filter(|n| msg.streaming && !crate::tools::is_hidden_tool(n));
+    let (right, right_style) = match (msg.waiting, tool) {
+        (true, _) => ("waiting…", dim),
+        (false, Some(t)) => (t, Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+        _ => (msg.timestamp.as_str(), dim),
+    };
     let right_w = INLINE_RIGHT.max(UnicodeWidthStr::width(right) + 1);
     let text_w = width.saturating_sub(INLINE_LEFT + right_w).max(1);
-    let dim = Style::default().fg(Color::DarkGray);
     let cursor = || Span::styled("▌", dim);
 
     let has_reply = !msg.content.is_empty();
@@ -846,7 +751,7 @@ fn push_message_inlined(
         if i == 0 && !right.is_empty() {
             let used = INLINE_LEFT + row_w + UnicodeWidthStr::width(right);
             spans.push(Span::raw(" ".repeat(width.saturating_sub(used).max(1))));
-            spans.push(Span::styled(right.to_string(), dim));
+            spans.push(Span::styled(right.to_string(), right_style));
         }
         if msg.waiting {
             for span in &mut spans {
@@ -926,7 +831,7 @@ fn wrapped_row_count(lines: &[Line<'_>], area_width: u16) -> usize {
     total
 }
 
-fn assistant_base(app: &App, width: u16, viewport_h: usize) -> usize {
+fn assistant_base(app: &App, head: &[Line<'static>], width: u16, viewport_h: usize) -> usize {
     if viewport_h == 0 {
         return 0;
     }
@@ -936,7 +841,26 @@ fn assistant_base(app: &App, width: u16, viewport_h: usize) -> usize {
     if newest.role != Role::Assistant || newest.content.is_empty() {
         return 0;
     }
-    let mut prefix: Vec<Line<'static>> = Vec::new();
+    let mut prefix = head.to_vec();
+    let mut tail: Vec<Line<'static>> = Vec::new();
+    let reply_rows = push_message(&mut tail, newest, width, app.accent, app.nametags, false);
+    prefix.extend(tail.into_iter().take(reply_rows));
+    let end = wrapped_row_count(&prefix, width);
+    if end > viewport_h { end } else { 0 }
+}
+
+fn turn_open(app: &App, input: &Input) -> bool {
+    !app.in_flight || !input.text.is_empty()
+}
+
+fn head_lines(app: &App, input: &Input, width: u16) -> (Vec<Line<'static>>, Option<(usize, u16)>) {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let caret = turn_open(app, input).then(|| {
+        let hint = (app.messages.is_empty() && input.text.is_empty()).then_some(DRAFT_HINT);
+        let caret = push_draft(&mut out, input, width, app.nametags, hint);
+        out.push(Line::from(""));
+        caret
+    });
     if !app.awaiting.is_empty() {
         let phantom = Message {
             role: Role::User,
@@ -953,14 +877,89 @@ fn assistant_base(app: &App, width: u16, viewport_h: usize) -> usize {
             turn_id: 0,
             tool_events: Vec::new(),
         };
-        push_message(&mut prefix, &phantom, width, app.accent, app.nametags, false);
-        prefix.push(Line::from(""));
+        push_message(&mut out, &phantom, width, app.accent, app.nametags, false);
+        out.push(Line::from(""));
     }
-    let mut head: Vec<Line<'static>> = Vec::new();
-    let reply_rows = push_message(&mut head, newest, width, app.accent, app.nametags, false);
-    prefix.extend(head.into_iter().take(reply_rows));
-    let end = wrapped_row_count(&prefix, width);
-    if end > viewport_h { end } else { 0 }
+    (out, caret)
+}
+
+const DRAFT_HINT: &str = "^s settings  ^c exit";
+
+fn push_draft(
+    out: &mut Vec<Line<'static>>,
+    input: &Input,
+    width: u16,
+    nametags: crate::config::NametagMode,
+    hint: Option<&str>,
+) -> (usize, u16) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let width = width as usize;
+    let you = Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::DarkGray);
+    let inlined = nametags == crate::config::NametagMode::Inlined;
+    let (left, text_w) = if inlined {
+        (INLINE_LEFT, width.saturating_sub(INLINE_LEFT + INLINE_RIGHT))
+    } else {
+        (0, width)
+    };
+    let g: Vec<&str> = input.text.graphemes(true).collect();
+    let rows = wrap_draft(&g, text_w.saturating_sub(1).max(1));
+    let at = input.col.min(g.len());
+    let row = rows.iter().rposition(|&(s, _)| s <= at).unwrap_or(0);
+    let col = left + UnicodeWidthStr::width(g[rows[row].0..at].concat().as_str());
+    let hint_pad = |used: usize, h: &str| " ".repeat(width.saturating_sub(used + UnicodeWidthStr::width(h)).max(1));
+
+    let top = out.len();
+    if !inlined {
+        let mut spans = vec![Span::styled("you", you)];
+        if let Some(h) = hint {
+            spans.push(Span::raw(hint_pad(3, h)));
+            spans.push(Span::styled(h.to_string(), dim));
+        }
+        out.push(Line::from(spans));
+    }
+    for (i, &(s, e)) in rows.iter().enumerate() {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if inlined {
+            let mark = if i == 0 { USER_MARK } else { "" };
+            let mark_w = UnicodeWidthStr::width(mark);
+            spans.push(Span::styled(mark, you));
+            spans.push(Span::raw(" ".repeat(INLINE_LEFT.saturating_sub(mark_w).max(1))));
+        }
+        spans.push(Span::raw(g[s..e].concat()));
+        if let (true, 0, Some(h)) = (inlined, i, hint) {
+            spans.push(Span::raw(hint_pad(INLINE_LEFT, h)));
+            spans.push(Span::styled(h.to_string(), dim));
+        }
+        out.push(Line::from(spans));
+    }
+    (top + usize::from(!inlined) + row, col as u16)
+}
+
+fn wrap_draft(g: &[&str], width: usize) -> Vec<(usize, usize)> {
+    let gw = |s: &&str| UnicodeWidthStr::width(*s);
+    let mut rows = Vec::new();
+    let (mut start, mut w, mut space) = (0usize, 0usize, None::<usize>);
+    for (i, s) in g.iter().enumerate() {
+        if w + gw(s) > width && i > start {
+            if *s == " " {
+                rows.push((start, i + 1));
+                (start, w, space) = (i + 1, 0, None);
+                continue;
+            }
+            let cut = space.filter(|&sp| sp > start).map_or(i, |sp| sp + 1);
+            rows.push((start, cut));
+            start = cut;
+            w = g[cut..i].iter().map(gw).sum();
+            space = None;
+        }
+        if *s == " " {
+            space = Some(i);
+        }
+        w += gw(s);
+    }
+    rows.push((start, g.len()));
+    rows
 }
 
 fn page_trigger(base: usize, viewport_h: usize) -> usize {
@@ -1214,6 +1213,43 @@ mod tests {
         let lines = rendered(&thinking_message("", "only the trace"));
         assert!(lines.iter().any(|l| l.contains("heart")));
         assert!(!lines.iter().any(|l| l.contains("brain")));
+    }
+
+    fn draft(text: &str, col: usize, width: u16, mode: crate::config::NametagMode) -> (Vec<String>, (usize, u16)) {
+        let input = Input { text: text.to_string(), col };
+        let mut out = Vec::new();
+        let caret = push_draft(&mut out, &input, width, mode, None);
+        (out.iter().map(|l| l.to_string()).collect(), caret)
+    }
+
+    #[test]
+    fn wrap_draft_breaks_at_spaces_and_covers_every_grapheme() {
+        let g: Vec<&str> = "hello there world".split("").filter(|s| !s.is_empty()).collect();
+        let rows = wrap_draft(&g, 8);
+        assert_eq!(rows, vec![(0, 6), (6, 12), (12, 17)]);
+        let long: Vec<&str> = vec!["x"; 10];
+        assert_eq!(wrap_draft(&long, 4), vec![(0, 4), (4, 8), (8, 10)]);
+        assert_eq!(wrap_draft(&[], 4), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn empty_draft_puts_the_caret_on_the_turn_row() {
+        let (rows, caret) = draft("", 0, 40, crate::config::NametagMode::Standout);
+        assert_eq!(rows[0], "you");
+        assert_eq!(caret, (1, 0));
+        let (rows, caret) = draft("", 0, 40, crate::config::NametagMode::Inlined);
+        assert!(rows[0].starts_with(USER_MARK));
+        assert_eq!(caret, (0, INLINE_LEFT as u16));
+    }
+
+    #[test]
+    fn caret_follows_the_wrapped_draft() {
+        let mode = crate::config::NametagMode::Standout;
+        let (rows, caret) = draft("hello there world", 17, 9, mode);
+        assert_eq!(&rows[1..], ["hello ", "there ", "world"]);
+        assert_eq!(caret, (3, 5));
+        assert_eq!(draft("hello there world", 6, 9, mode).1, (2, 0));
+        assert_eq!(draft("hello there world", 2, 9, mode).1, (1, 2));
     }
 
     #[test]

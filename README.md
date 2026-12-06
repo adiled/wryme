@@ -186,7 +186,7 @@ Type in terminal or desktop app search:
 wme
 ```
 
-The window opens. The blinking cursor is in a box at the top. Write away! Press **Enter**. The answer streams in below.
+The window opens. Your turn sits at the head of the page, a blinking cursor and no box. Write away! Press **Enter**. The answer streams in below.
 
 Want quick response?
 

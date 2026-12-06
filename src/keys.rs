@@ -188,8 +188,14 @@ pub fn handle_key(
         KeyCode::Right => input.move_right(),
         KeyCode::Home => input.home(),
         KeyCode::End => input.end(),
-        KeyCode::Backspace => input.backspace(),
-        KeyCode::Delete => input.delete_forward(),
+        KeyCode::Backspace => {
+            input.backspace();
+            to_head(app);
+        }
+        KeyCode::Delete => {
+            input.delete_forward();
+            to_head(app);
+        }
         KeyCode::Char(c) => {
             if ctrl {
                 match c {
@@ -204,10 +210,17 @@ pub fn handle_key(
                 }
             } else {
                 input.insert_char(c);
+                to_head(app);
             }
         }
         _ => {}
     }
+}
+
+fn to_head(app: &mut App) {
+    app.current_page = 0;
+    app.scroll_row = 0;
+    app.wheel_accum = 0;
 }
 
 pub fn start_shop_check(app: &mut App, tx: &mpsc::UnboundedSender<StreamEvent>) {
@@ -315,7 +328,10 @@ pub fn start_guest_turn(
 
 pub fn handle_paste(text: &str, app: &mut App, input: &mut Input) {
     match app.popup.mode {
-        popup::Mode::Closed => input.insert_paste(text),
+        popup::Mode::Closed => {
+            input.insert_paste(text);
+            to_head(app);
+        }
         popup::Mode::SaveAs => app.popup.name_input.insert_paste(text),
         popup::Mode::DialEdit => app.popup.dial_input.insert_paste(text),
         popup::Mode::Browse => {}
