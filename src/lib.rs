@@ -2,6 +2,7 @@ pub mod api;
 pub mod api_chat;
 pub mod api_responses;
 pub mod app;
+pub mod ask;
 pub mod book;
 pub mod config;
 pub mod demo;
@@ -19,6 +20,8 @@ pub mod reservoir;
 #[path = "reservoir_stub.rs"]
 pub mod reservoir;
 pub mod select;
+#[cfg(unix)]
+pub mod serve;
 pub mod shell_env;
 pub mod shop;
 pub mod shop_memory;
@@ -117,14 +120,18 @@ where
     crate::web::announce_window(&window_id);
     let (guest_tx, mut guest_rx) =
         mpsc::unbounded_channel::<crate::windows::Note>();
+    let (hear_tx, mut hear_rx) = mpsc::unbounded_channel::<crate::ask::Inbound>();
+    let (said_tx, mut said_rx) = mpsc::unbounded_channel::<(String, crate::ask::Said)>();
     #[cfg(not(unix))]
-    let _ = &guest_tx;
+    let _ = (&guest_tx, &hear_tx);
     #[cfg(unix)]
-    crate::windows::ensure_reader(&window_id, guest_tx);
+    crate::windows::ensure_reader(&window_id, guest_tx, hear_tx.clone());
     #[cfg(unix)]
     let mut doorway_thread: Option<std::thread::JoinHandle<()>> = None;
     #[cfg(unix)]
     let mut tick: u64 = 0;
+    #[cfg(unix)]
+    let served = shop::load_served();
 
     loop {
         terminal
@@ -177,18 +184,31 @@ where
             Some(note) = guest_rx.recv() => {
                 crate::keys::take_note(&mut app, &client, &tx, &mut in_flight_task, note);
             }
+            Some(heard) = hear_rx.recv() => {
+                app.hear(heard, &said_tx, input.text.is_empty());
+            }
+            Some((key, said)) = said_rx.recv() => {
+                #[cfg(unix)]
+                crate::windows::say(&key, said);
+                #[cfg(not(unix))]
+                let _ = (key, said);
+            }
             _ = platform::sleep(std::time::Duration::from_millis(250)) => {
+                app.check_asks();
+                app.serving = app.being().map(str::to_string).into_iter().collect();
+                #[cfg(unix)]
+                crate::windows::set_serving(app.serving.clone());
                 #[cfg(unix)]
                 {
                     tick += 1;
                     if tick.is_multiple_of(8)
                         && doorway_thread.as_ref().is_none_or(|h| h.is_finished())
-                        && let Some(h) = crate::windows::hub::spawn_volunteer()
+                        && let Some(h) = crate::windows::hub::spawn_volunteer(served.clone())
                     {
                         doorway_thread = Some(h);
                     }
                 }
-                if (jobs::has_due() || crate::windows::has_due()) && !app.in_flight {
+                if (jobs::has_due() || crate::windows::has_due()) && !app.in_flight && app.being().is_none() {
                     let _ = app.reservoir.lock().map(|mut r| r.turn_started());
                     app.begin_assistant();
                     app.in_flight = true;
@@ -210,6 +230,7 @@ where
         }
     }
 
+    drop(hear_tx);
     if let Some(t) = in_flight_task.take() {
         t.abort();
     }

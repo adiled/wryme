@@ -68,6 +68,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                         Span::styled(app.active_station.model.clone(), style),
                     ]));
                 }
+                popup::Row::Shop => {
+                    let style = focus_style(selected, app.accent);
+                    let choices = popup::shop_choices(app);
+                    let at = choices.iter().position(|s| s.name == app.active_shop.name).map_or(0, |i| i + 1);
+                    lines.push(Line::from(vec![
+                        Span::styled("  ", style),
+                        Span::styled("shop         ", style),
+                        Span::styled(app.active_shop.name.clone(), style),
+                        dim(format!("  {at} of {}", choices.len())),
+                    ]));
+                }
                 popup::Row::Dial(idx) => {
                     let style = focus_style(selected, app.accent);
                     if let Some(meta) = popup::dial_metas().get(*idx) {
@@ -416,5 +427,25 @@ mod tests {
         assert!(!has("claude-sonnet-5-5 • "), "a stationed model is listed as unstationed");
         app.memory.insert("claude-opus-5-5".into(), "hum".into());
         assert!(screen(&mut app).iter().any(|l| l.contains("opus (claude-opus-5-5) • hum")));
+    }
+
+    #[test]
+    fn a_model_two_shops_offer_has_a_shop_row_that_cycles() {
+        let dwarf = shop("dwarfstar", &["deepseek-v4-flash"]);
+        let hum = shop("hum", &["deepseek-v4-flash"]);
+        let flash = station("flash", "deepseek-v4-flash");
+        let mut app = App::new(None, vec![Shop::demo(), dwarf.clone(), hum], vec![Station::demo()], flash, dwarf, None);
+        app.popup.mode = popup::Mode::Browse;
+        let has = |lines: &[String], want: &str| lines.iter().any(|l| l.contains(want));
+        let lines = screen(&mut app);
+        assert!(has(&lines, "shop         dwarfstar  1 of 2"), "{}", lines.join("\n"));
+        app.popup.selected = popup::rows(&app).iter().position(|r| matches!(r, popup::Row::Shop)).unwrap();
+        popup::adjust(&mut app, 1);
+        assert_eq!(app.active_shop.name, "hum");
+        assert!(has(&screen(&mut app), "shop         hum  2 of 2"));
+        popup::adjust(&mut app, 1);
+        assert_eq!(app.active_shop.name, "dwarfstar");
+        app.active_station.model = "glm-5.3-flash".into();
+        assert!(!popup::rows(&app).iter().any(|r| matches!(r, popup::Row::Shop)));
     }
 }

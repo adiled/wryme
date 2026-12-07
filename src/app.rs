@@ -98,6 +98,9 @@ pub struct App {
     pub reservoir: Arc<Mutex<Reservoir>>,
     pub selection: Option<crate::select::Selection>,
     pub screen: crate::select::Screen,
+    pub asks: Vec<crate::ask::Ask>,
+    pub focus: Option<u64>,
+    pub serving: Vec<String>,
     turn_counter: u64,
     last_stream_was_brain: bool,
     last_stream_was_heart: bool,
@@ -193,6 +196,9 @@ impl App {
             reservoir: Arc::new(Mutex::new(Reservoir::load())),
             selection: None,
             screen: Vec::new(),
+            asks: Vec::new(),
+            focus: None,
+            serving: Vec::new(),
             turn_counter: 0,
             last_stream_was_brain: false,
             last_stream_was_heart: false,
@@ -335,6 +341,69 @@ impl App {
         {
             e.record_turn("user", &last.content);
         }
+    }
+
+    pub fn being(&self) -> Option<&str> {
+        (self.active_shop.protocol == crate::shop::Protocol::Served).then_some(self.active_station.model.as_str())
+    }
+
+    pub fn hear(&mut self, heard: crate::ask::Inbound, reply: &crate::ask::Reply, head_empty: bool) {
+        use crate::ask::{Inbound, State};
+        match heard {
+            Inbound::Ask { key, model, from, prompt } => {
+                let asked = crate::ask::Asked { key, model, from, prompt, reply: reply.clone() };
+                self.take_ask(asked, head_empty || self.being().is_some());
+            }
+            Inbound::Taken(key) => self.asks.retain(|a| a.key != key),
+            Inbound::Gone(key) => {
+                for a in self.asks.iter_mut().filter(|a| a.key == key && a.is_open()) {
+                    a.state = State::Gone;
+                }
+            }
+        }
+        self.settle_focus();
+    }
+
+    pub fn take_ask(&mut self, asked: crate::ask::Asked, head_empty: bool) {
+        let id = self.asks.last().map_or(1, |a| a.id + 1);
+        let at = self.messages.len();
+        self.asks.push(crate::ask::Ask::new(id, at, now_hhmm(), asked));
+        if self.focus.is_none() && head_empty {
+            self.focus = Some(id);
+        }
+    }
+
+    pub fn focused_ask(&mut self) -> Option<&mut crate::ask::Ask> {
+        let id = self.focus?;
+        self.asks.iter_mut().find(|a| a.id == id && a.is_open())
+    }
+
+    pub fn open_asks(&self) -> usize {
+        self.asks.iter().filter(|a| a.is_open()).count()
+    }
+
+    pub fn settle_focus(&mut self) {
+        let open = |id: u64| self.asks.iter().any(|a| a.id == id && a.is_open());
+        if self.focus.is_some_and(|id| !open(id)) {
+            self.focus = self.asks.iter().find(|a| a.is_open()).map(|a| a.id);
+        }
+    }
+
+    pub fn cycle_focus(&mut self) {
+        let mut turns: Vec<Option<u64>> = Vec::new();
+        if self.being().is_none() || self.open_asks() == 0 {
+            turns.push(None);
+        }
+        turns.extend(self.asks.iter().filter(|a| a.is_open()).map(|a| Some(a.id)));
+        let at = turns.iter().position(|t| *t == self.focus).unwrap_or(0);
+        self.focus = turns[(at + 1) % turns.len()];
+    }
+
+    pub fn check_asks(&mut self) {
+        for a in &mut self.asks {
+            a.check();
+        }
+        self.settle_focus();
     }
 
     pub fn push_guest(&mut self, note: crate::windows::Note) {
@@ -715,6 +784,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         app.engine = Arc::new(Mutex::new(book::open_engine(&dir).unwrap()));
         app
+    }
+
+    fn asked(prompt: &str) -> (crate::ask::Asked, tokio::sync::mpsc::UnboundedReceiver<(String, crate::ask::Said)>) {
+        let (reply, rx) = tokio::sync::mpsc::unbounded_channel();
+        let asked = crate::ask::Asked {
+            key: format!("k-{prompt}"),
+            model: "human".into(),
+            from: "planner".into(),
+            prompt: prompt.into(),
+            reply,
+        };
+        (asked, rx)
+    }
+
+    #[test]
+    fn an_ask_takes_the_cursor_only_from_an_empty_head() {
+        let mut app = test_app();
+        let (a, _ra) = asked("one?");
+        app.take_ask(a, false);
+        assert_eq!(app.focus, None);
+        let (b, _rb) = asked("two?");
+        app.focus = None;
+        app.take_ask(b, true);
+        assert_eq!(app.focus, Some(2));
+        assert_eq!(app.open_asks(), 2);
+    }
+
+    #[test]
+    fn tab_walks_the_open_turns_and_an_answer_moves_on() {
+        let mut app = test_app();
+        let (a, _ra) = asked("one?");
+        let (b, _rb) = asked("two?");
+        app.take_ask(a, true);
+        app.take_ask(b, true);
+        assert_eq!(app.focus, Some(1));
+        app.cycle_focus();
+        assert_eq!(app.focus, Some(2));
+        app.cycle_focus();
+        assert_eq!(app.focus, None);
+        app.cycle_focus();
+        assert_eq!(app.focus, Some(1));
+        let ask = app.focused_ask().unwrap();
+        ask.draft.insert_str("yes");
+        assert!(ask.finish());
+        app.settle_focus();
+        assert_eq!(app.focus, Some(2));
+    }
+
+    fn being_human(app: &mut App) {
+        app.active_shop = Shop {
+            protocol: crate::shop::Protocol::Served,
+            models: vec!["human".into()],
+            ..Shop::demo()
+        };
+        app.active_station.model = "human".into();
+    }
+
+    #[test]
+    fn a_window_on_a_served_model_is_being_it() {
+        let mut app = test_app();
+        assert_eq!(app.being(), None);
+        being_human(&mut app);
+        assert_eq!(app.being(), Some("human"));
+    }
+
+    #[test]
+    fn a_taken_ask_disappears_and_a_gone_one_stays_marked() {
+        let mut app = test_app();
+        being_human(&mut app);
+        let (reply, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let heard = |key: &str| crate::ask::Inbound::Ask {
+            key: key.into(),
+            model: "human".into(),
+            from: "planner".into(),
+            prompt: "hi?".into(),
+        };
+        app.hear(heard("a1"), &reply, false);
+        app.hear(heard("a2"), &reply, false);
+        assert_eq!(app.focus, Some(1));
+        app.hear(crate::ask::Inbound::Taken("a1".into()), &reply, false);
+        assert_eq!(app.asks.len(), 1);
+        assert_eq!(app.focus, Some(2));
+        app.hear(crate::ask::Inbound::Gone("a2".into()), &reply, false);
+        assert_eq!(app.asks[0].state, crate::ask::State::Gone);
+        assert_eq!(app.focus, None);
+    }
+
+    #[test]
+    fn tab_skips_the_head_while_being_a_model_with_asks_open() {
+        let mut app = test_app();
+        being_human(&mut app);
+        let (a, _ra) = asked("one?");
+        let (b, _rb) = asked("two?");
+        app.take_ask(a, true);
+        app.take_ask(b, true);
+        app.cycle_focus();
+        assert_eq!(app.focus, Some(2));
+        app.cycle_focus();
+        assert_eq!(app.focus, Some(1));
+    }
+
+    #[test]
+    fn asks_stay_off_the_station_wire() {
+        let mut app = test_app();
+        app.push_user("hi".into(), vec![]);
+        let (a, _ra) = asked("one?");
+        app.take_ask(a, true);
+        assert_eq!(app.asks[0].at, 1);
+        assert_eq!(app.api_messages().iter().filter(|m| m.role == "user").count(), 1);
+        assert_eq!(app.wire_for_turn().tail_n, 1);
     }
 
     #[test]

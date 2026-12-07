@@ -455,6 +455,9 @@ impl Client {
             Protocol::ChatCompletions => {
                 crate::api_chat::stream(self, shop, station, messages, engine, tx, due).await
             }
+            Protocol::Served => {
+                anyhow::bail!("{} is you: it answers asks, it takes no prompts", station.model)
+            }
             Protocol::Responses => {
                 crate::api_responses::stream(
                     self,

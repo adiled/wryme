@@ -40,6 +40,7 @@ pub enum Row {
     SectionHeader(&'static str),
     ActiveStation,
     Model,
+    Shop,
     Dial(usize),
     SavedStation(usize),
     Unstationed(String),
@@ -114,6 +115,9 @@ fn station_rows(app: &App) -> Vec<Row> {
         Row::ActiveStation,
         Row::Model,
     ];
+    if crate::shop::listing(&app.shops, &app.active_station.model).len() > 1 {
+        out.push(Row::Shop);
+    }
     for i in 0..dial_metas().len() {
         out.push(Row::Dial(i));
     }
@@ -242,6 +246,7 @@ pub fn adjust(app: &mut App, delta: i32) {
     let row = r.get(app.popup.selected).cloned();
     match row {
         Some(Row::Model) => cycle_model(app, delta),
+        Some(Row::Shop) => cycle_shop(app, delta),
         Some(Row::Dial(idx)) => {
             if let Some(meta) = dial_metas().get(idx) {
                 (meta.cycle)(&mut app.active_station.dials, delta);
@@ -288,7 +293,7 @@ fn activate_row(app: &mut App, row: Row) {
         Row::Dial(idx) => {
             enter_dial_edit(app, idx);
         }
-        Row::Model => {
+        Row::Model | Row::Shop => {
             adjust(app, 1);
         }
         Row::PrefVoice => toggle_voice(app),
@@ -454,7 +459,7 @@ pub fn commit_update(app: &mut App) {
 }
 
 fn load_station(app: &mut App, st: Station, origin: Option<String>) {
-    match crate::shop::known(&app.shops, &app.memory, &st.model).cloned() {
+    match crate::shop::settled(&app.shops, &app.memory, &st.model).cloned() {
         Some(shop) => apply_station(app, st, origin, shop),
         None => {
             app.note(format!("looking for {} on the shops…", st.model));
@@ -511,12 +516,30 @@ fn cycle_model(app: &mut App, delta: i32) {
     let n = all_models.len() as i32;
     let next = ((cur as i32 + delta).rem_euclid(n)) as usize;
     let next_model = all_models[next].clone();
-    if let Some(shop) = crate::shop::find_for_model(&app.shops, &next_model).cloned() {
+    if let Some(shop) = crate::shop::settled(&app.shops, &app.memory, &next_model).cloned() {
         app.active_station.model = next_model;
         app.active_shop = shop;
         app.last_response_id = None;
         app.forget_wire();
     }
+}
+
+pub fn shop_choices(app: &App) -> Vec<&Shop> {
+    crate::shop::listing(&app.shops, &app.active_station.model)
+}
+
+fn cycle_shop(app: &mut App, delta: i32) {
+    let choices = shop_choices(app);
+    if choices.len() < 2 {
+        return;
+    }
+    let cur = choices.iter().position(|s| s.name == app.active_shop.name).unwrap_or(0);
+    let next = (cur as i32 + delta).rem_euclid(choices.len() as i32) as usize;
+    let shop = choices[next].clone();
+    app.note(format!("{} via {}", app.active_station.model, shop.name));
+    app.active_shop = shop;
+    app.last_response_id = None;
+    app.forget_wire();
 }
 
 fn collect_models(shops: &[Shop]) -> Vec<String> {
@@ -736,13 +759,14 @@ pub fn help_rows() -> Vec<(String, String)> {
         ("Ctrl-U".into(), "kill to start of line".into()),
         ("Ctrl-K".into(), "kill to end of line".into()),
         ("Ctrl-W".into(), "kill previous word".into()),
+        ("Tab".into(), "move between your open turns".into()),
         ("Ctrl-S".into(), "open / close this popup".into()),
         ("Tab / F1".into(), "switch Station / Shops / Pref / Help tab".into()),
         ("Mouse wheel".into(), "scroll in page / scroll view".into()),
         ("".into(), "".into()),
         ("In the Station tab:".into(), "".into()),
         ("↑ / ↓".into(), "move between selectable rows".into()),
-        ("← / →".into(), "adjust model / dials (also Enter)".into()),
+        ("← / →".into(), "adjust model / shop / dials (also Enter)".into()),
         ("Enter".into(), "load station / update / save-as".into()),
         ("PgUp / PgDn".into(), "scroll the popup body".into()),
         ("Esc".into(), "close popup".into()),
@@ -810,6 +834,7 @@ fn protocol_label(p: Protocol) -> &'static str {
         Protocol::Demo => "demo",
         Protocol::ChatCompletions => "chat",
         Protocol::Responses => "responses",
+        Protocol::Served => "you",
     }
 }
 
