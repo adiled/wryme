@@ -122,6 +122,15 @@ pub fn handle_key(
             }
         }
         KeyCode::Enter => {
+            if let Some(a) = app.focused_ask() {
+                if a.finish() {
+                    app.settle_focus();
+                }
+                return;
+            }
+            if app.being().is_some() {
+                return;
+            }
             let text = input.take().trim().to_string();
             if text.is_empty() {
                 return;
@@ -133,10 +142,12 @@ pub fn handle_key(
                     app.awaiting.push('\n');
                     app.awaiting.push_str(&text);
                 }
-                return;
+            } else {
+                start_turn(app, client, tx, in_flight, text);
             }
-            start_turn(app, client, tx, in_flight, text);
+            app.focus = app.asks.iter().find(|a| a.is_open()).map(|a| a.id);
         }
+        KeyCode::Tab => app.cycle_focus(),
         KeyCode::PageUp => match app.view_mode {
             ViewMode::Page => {
                 let base = app.page_base;
@@ -184,40 +195,59 @@ pub fn handle_key(
                 app.scroll_row = app.scroll_row.saturating_sub(step);
             }
         },
-        KeyCode::Left => input.move_left(),
-        KeyCode::Right => input.move_right(),
-        KeyCode::Home => input.home(),
-        KeyCode::End => input.end(),
+        KeyCode::Left => on_draft(app, input, Input::move_left),
+        KeyCode::Right => {
+            on_draft(app, input, Input::move_right);
+            edited(app);
+        }
+        KeyCode::Home => on_draft(app, input, Input::home),
+        KeyCode::End => {
+            on_draft(app, input, Input::end);
+            edited(app);
+        }
         KeyCode::Backspace => {
-            input.backspace();
-            to_head(app);
+            on_draft(app, input, Input::backspace);
+            edited(app);
         }
         KeyCode::Delete => {
-            input.delete_forward();
-            to_head(app);
+            on_draft(app, input, Input::delete_forward);
+            edited(app);
         }
         KeyCode::Char(c) => {
             if ctrl {
                 match c {
-                    'u' => input.kill_to_start(),
-                    'k' => input.kill_to_end(),
-                    'a' => input.home(),
-                    'e' => input.end(),
-                    'w' => input.kill_prev_word(),
+                    'u' => on_draft(app, input, Input::kill_to_start),
+                    'k' => on_draft(app, input, Input::kill_to_end),
+                    'a' => on_draft(app, input, Input::home),
+                    'e' => on_draft(app, input, Input::end),
+                    'w' => on_draft(app, input, Input::kill_prev_word),
                     't' => toggle_view_mode(app),
                     's' => popup::toggle(app),
                     _ => {}
                 }
             } else {
-                input.insert_char(c);
-                to_head(app);
+                on_draft(app, input, |d| d.insert_char(c));
+                edited(app);
             }
         }
         _ => {}
     }
 }
 
-fn to_head(app: &mut App) {
+fn on_draft(app: &mut App, input: &mut Input, edit: impl FnOnce(&mut Input)) {
+    let being = app.being().is_some();
+    let id = app.focus;
+    match app.asks.iter_mut().find(|a| Some(a.id) == id && a.is_open()) {
+        Some(a) => edit(&mut a.draft),
+        None if !being => edit(input),
+        None => {}
+    }
+}
+
+fn edited(app: &mut App) {
+    if let Some(a) = app.focused_ask() {
+        a.flush();
+    }
     app.current_page = 0;
     app.scroll_row = 0;
     app.wheel_accum = 0;
@@ -286,7 +316,7 @@ pub fn take_note(
     in_flight: &mut Option<crate::platform::Task>,
     note: crate::windows::Note,
 ) {
-    if app.in_flight {
+    if app.in_flight || app.being().is_some() {
         app.guest_queue.push(note);
     } else {
         start_guest_turn(app, client, tx, in_flight, note);
@@ -329,8 +359,8 @@ pub fn start_guest_turn(
 pub fn handle_paste(text: &str, app: &mut App, input: &mut Input) {
     match app.popup.mode {
         popup::Mode::Closed => {
-            input.insert_paste(text);
-            to_head(app);
+            on_draft(app, input, |d| d.insert_paste(text));
+            edited(app);
         }
         popup::Mode::SaveAs => app.popup.name_input.insert_paste(text),
         popup::Mode::DialEdit => app.popup.dial_input.insert_paste(text),

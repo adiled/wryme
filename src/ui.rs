@@ -23,14 +23,8 @@ pub fn draw(f: &mut Frame, app: &mut App, input: &Input) {
     let (messages_chunk, status_chunk) = (chunks[0], chunks[1]);
 
     let msg_width = messages_chunk.width;
-    let (head, caret) = head_lines(app, input, msg_width);
-    let mut lines = head.clone();
-    let live = thinking_turn(&app.messages);
-    for msg in app.messages.iter().rev() {
-        let thinking_live = live == Some(msg.turn_id);
-        push_message(&mut lines, msg, msg_width, app.accent, app.nametags, thinking_live);
-        lines.push(Line::from(""));
-    }
+    let Book { lines, caret, reply_end } = book(app, input, msg_width);
+    let caret = caret.map(|(line, col)| (wrapped_row_count(&lines[..line], msg_width), col));
     let messages_para = Paragraph::new(Text::from(lines.clone()))
         .wrap(Wrap { trim: false })
         .block(Block::default().borders(Borders::NONE));
@@ -38,7 +32,7 @@ pub fn draw(f: &mut Frame, app: &mut App, input: &Input) {
     let viewport_h = messages_chunk.height as usize;
     app.last_viewport_h = viewport_h;
     let total_rows = wrapped_row_count(&lines, messages_chunk.width);
-    let base = assistant_base(app, &head, messages_chunk.width, viewport_h);
+    let base = reply_end.filter(|&end| viewport_h > 0 && end > viewport_h).unwrap_or(0);
     app.page_base = base;
     let trigger = page_trigger(base, viewport_h);
     let n_pages = if total_rows == 0 || viewport_h == 0 {
@@ -130,6 +124,15 @@ pub fn draw(f: &mut Frame, app: &mut App, input: &Input) {
     }
     #[cfg(not(feature = "reservoir"))]
     {
+        pieces.push(Span::raw(dot));
+    }
+    if !app.serving.is_empty() {
+        let who = app.serving.join(", ");
+        let label = match app.open_asks() {
+            0 => format!("serving {who}"),
+            n => format!("serving {who} ({n})"),
+        };
+        pieces.push(Span::styled(label, Style::default().fg(app.accent)));
         pieces.push(Span::raw(dot));
     }
     pieces.push(Span::raw(format!("{} msg", app.messages.len())));
@@ -454,7 +457,8 @@ fn push_message(
     let role_text = match (&msg.role, &msg.guest) {
         (Role::User, Some(from)) => format!("guest@{from}"),
         (Role::User, None) => "you".to_string(),
-        (Role::Assistant, _) => "assistant".to_string(),
+        (Role::Assistant, Some(from)) => from.clone(),
+        (Role::Assistant, None) => "assistant".to_string(),
     };
     let start = out.len();
 
@@ -604,6 +608,9 @@ fn inline_icon(msg: &Message) -> (&'static str, bool) {
     if msg.role == Role::User {
         return (USER_MARK, false);
     }
+    if msg.guest.is_some() {
+        return (ASK_MARK, false);
+    }
     if !msg.streaming {
         return ("⌃", false);
     }
@@ -668,7 +675,10 @@ fn push_message_inlined(
     if has_reply {
         match msg.role {
             Role::Assistant => {
-                for line in crate::md::render(&msg.content, cursor_in_reply) {
+                for (i, mut line) in crate::md::render(&msg.content, cursor_in_reply).into_iter().enumerate() {
+                    if let (0, Some(from)) = (i, &msg.guest) {
+                        line.spans.insert(0, Span::styled(format!("@{from} "), Style::default().fg(role_color)));
+                    }
                     rows.extend(wrap_line(line, text_w));
                 }
             }
@@ -831,23 +841,79 @@ fn wrapped_row_count(lines: &[Line<'_>], area_width: u16) -> usize {
     total
 }
 
-fn assistant_base(app: &App, head: &[Line<'static>], width: u16, viewport_h: usize) -> usize {
-    if viewport_h == 0 {
-        return 0;
-    }
-    let Some(newest) = app.messages.last() else {
-        return 0;
-    };
-    if newest.role != Role::Assistant || newest.content.is_empty() {
-        return 0;
-    }
-    let mut prefix = head.to_vec();
-    let mut tail: Vec<Line<'static>> = Vec::new();
-    let reply_rows = push_message(&mut tail, newest, width, app.accent, app.nametags, false);
-    prefix.extend(tail.into_iter().take(reply_rows));
-    let end = wrapped_row_count(&prefix, width);
-    if end > viewport_h { end } else { 0 }
+struct Book {
+    lines: Vec<Line<'static>>,
+    caret: Option<(usize, u16)>,
+    reply_end: Option<usize>,
 }
+
+fn book(app: &App, input: &Input, width: u16) -> Book {
+    let (mut lines, mut caret) = head_lines(app, input, width);
+    let live = thinking_turn(&app.messages);
+    let newest = app.messages.len();
+    let mut asks = app.asks.iter().rev().peekable();
+    let mut reply_end = None;
+    for (i, msg) in app.messages.iter().enumerate().rev() {
+        while let Some(a) = asks.next_if(|a| a.at > i) {
+            caret = push_ask(&mut lines, a, app, width).or(caret);
+        }
+        let start = lines.len();
+        let thinking_live = live == Some(msg.turn_id);
+        let reply_rows = push_message(&mut lines, msg, width, app.accent, app.nametags, thinking_live);
+        if i + 1 == newest && msg.role == Role::Assistant && !msg.content.is_empty() {
+            reply_end = Some(wrapped_row_count(&lines[..start + reply_rows], width));
+        }
+        lines.push(Line::from(""));
+    }
+    for a in asks {
+        caret = push_ask(&mut lines, a, app, width).or(caret);
+    }
+    Book { lines, caret, reply_end }
+}
+
+fn head_focused(app: &App) -> bool {
+    app.focus.is_none_or(|id| !app.asks.iter().any(|a| a.id == id && a.is_open()))
+}
+
+fn push_ask(
+    out: &mut Vec<Line<'static>>,
+    ask: &crate::ask::Ask,
+    app: &App,
+    width: u16,
+) -> Option<(usize, u16)> {
+    use crate::ask::State;
+    let dim = Style::default().fg(Color::DarkGray);
+    let focused = app.focus == Some(ask.id) && ask.is_open();
+    let mut caret = None;
+    let said = ask.draft.text.trim();
+    match ask.state {
+        State::Open => {
+            let hint = (!focused && said.is_empty()).then_some("tab to answer");
+            let at = push_draft(out, &ask.draft, width, app.nametags, hint, true);
+            caret = focused.then_some(at);
+        }
+        State::Answered | State::Gone => {
+            if !said.is_empty() {
+                let answer = Message::plain(Role::User, said.to_string());
+                push_message(out, &answer, width, app.accent, app.nametags, false);
+            }
+            if ask.state == State::Gone {
+                out.push(Line::from(Span::styled(format!("{} left before the answer", ask.question.from), dim)));
+            }
+        }
+    }
+    out.push(Line::from(""));
+    let prompt = Message {
+        guest: Some(ask.question.from.clone()),
+        timestamp: ask.timestamp.clone(),
+        ..Message::plain(Role::Assistant, ask.question.prompt.clone())
+    };
+    push_message(out, &prompt, width, app.accent, app.nametags, false);
+    out.push(Line::from(""));
+    caret
+}
+
+const ASK_MARK: &str = "?";
 
 fn turn_open(app: &App, input: &Input) -> bool {
     !app.in_flight || !input.text.is_empty()
@@ -855,28 +921,25 @@ fn turn_open(app: &App, input: &Input) -> bool {
 
 fn head_lines(app: &App, input: &Input, width: u16) -> (Vec<Line<'static>>, Option<(usize, u16)>) {
     let mut out: Vec<Line<'static>> = Vec::new();
-    let caret = turn_open(app, input).then(|| {
-        let hint = (app.messages.is_empty() && input.text.is_empty()).then_some(DRAFT_HINT);
-        let caret = push_draft(&mut out, input, width, app.nametags, hint);
+    if let Some(model) = app.being() {
+        if !app.asks.iter().any(|a| a.is_open()) {
+            let dim = Style::default().fg(Color::DarkGray);
+            out.push(Line::from(Span::styled(format!("asks for {model} land here"), dim)));
+            out.push(Line::from(""));
+        }
+        return (out, None);
+    }
+    let focused = head_focused(app);
+    let shown = if focused { turn_open(app, input) } else { !input.text.is_empty() };
+    let caret = shown.then(|| {
+        let fresh = app.messages.is_empty() && app.asks.is_empty() && input.text.is_empty();
+        let caret = push_draft(&mut out, input, width, app.nametags, fresh.then_some(DRAFT_HINT), false);
         out.push(Line::from(""));
         caret
     });
+    let caret = caret.filter(|_| focused);
     if !app.awaiting.is_empty() {
-        let phantom = Message {
-            role: Role::User,
-            content: app.awaiting.clone(),
-            images: Vec::new(),
-            guest: None,
-            brain: String::new(),
-            heart: String::new(),
-            streaming: false,
-            waiting: true,
-            timestamp: String::new(),
-            phase: Phase::Streaming,
-            current_tool: None,
-            turn_id: 0,
-            tool_events: Vec::new(),
-        };
+        let phantom = Message { waiting: true, ..Message::plain(Role::User, app.awaiting.clone()) };
         push_message(&mut out, &phantom, width, app.accent, app.nametags, false);
         out.push(Line::from(""));
     }
@@ -891,6 +954,7 @@ fn push_draft(
     width: u16,
     nametags: crate::config::NametagMode,
     hint: Option<&str>,
+    pending_dim: bool,
 ) -> (usize, u16) {
     use unicode_segmentation::UnicodeSegmentation;
     let width = width as usize;
@@ -926,7 +990,11 @@ fn push_draft(
             spans.push(Span::styled(mark, you));
             spans.push(Span::raw(" ".repeat(INLINE_LEFT.saturating_sub(mark_w).max(1))));
         }
-        spans.push(Span::raw(g[s..e].concat()));
+        let lock = if pending_dim { input.lock.clamp(s, e) } else { e };
+        spans.push(Span::raw(g[s..lock].concat()));
+        if lock < e {
+            spans.push(Span::styled(g[lock..e].concat(), dim));
+        }
         if let (true, 0, Some(h)) = (inlined, i, hint) {
             spans.push(Span::raw(hint_pad(INLINE_LEFT, h)));
             spans.push(Span::styled(h.to_string(), dim));
@@ -1216,10 +1284,99 @@ mod tests {
     }
 
     fn draft(text: &str, col: usize, width: u16, mode: crate::config::NametagMode) -> (Vec<String>, (usize, u16)) {
-        let input = Input { text: text.to_string(), col };
+        let input = Input { text: text.to_string(), col, lock: 0 };
         let mut out = Vec::new();
-        let caret = push_draft(&mut out, &input, width, mode, None);
+        let caret = push_draft(&mut out, &input, width, mode, None, false);
         (out.iter().map(|l| l.to_string()).collect(), caret)
+    }
+
+    fn book_app() -> App {
+        let mut app = App::new(
+            None,
+            vec![crate::shop::Shop::demo()],
+            vec![crate::station::Station::demo()],
+            crate::station::Station::demo(),
+            crate::shop::Shop::demo(),
+            None,
+        );
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wryme_ui_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.engine = std::sync::Arc::new(std::sync::Mutex::new(crate::book::open_engine(&dir).unwrap()));
+        app
+    }
+
+    fn ask_in(app: &mut App, prompt: &str) -> tokio::sync::mpsc::UnboundedReceiver<(String, crate::ask::Said)> {
+        let (reply, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.take_ask(
+            crate::ask::Question { key: "a1".into(), model: "human".into(), from: "planner".into(), prompt: prompt.into() },
+            reply,
+            true,
+        );
+        rx
+    }
+
+    #[test]
+    fn a_focused_ask_holds_the_caret_and_the_head_lets_go() {
+        let mut app = book_app();
+        app.nametags = crate::config::NametagMode::Standout;
+        let _rx = ask_in(&mut app, "ship it?");
+        let b = book(&app, &Input::new(), 40);
+        let text: Vec<String> = b.lines.iter().map(|l| l.to_string()).collect();
+        assert_eq!(text[0], "you");
+        assert!(text[3].starts_with("planner"), "{text:?}");
+        assert_eq!(text[4], "ship it?");
+        assert_eq!(b.caret, Some((1, 0)));
+        app.focus = None;
+        let b = book(&app, &Input::new(), 40);
+        let text: Vec<String> = b.lines.iter().map(|l| l.to_string()).collect();
+        assert_eq!(b.caret, Some((1, 0)));
+        assert!(text.iter().any(|l| l.contains("tab to answer")), "{text:?}");
+    }
+
+    #[test]
+    fn a_window_being_a_model_has_no_head_turn() {
+        let mut app = book_app();
+        app.active_shop.protocol = crate::shop::Protocol::Served;
+        app.active_station.model = "human".into();
+        let b = book(&app, &Input::new(), 40);
+        assert_eq!(b.lines[0].to_string(), "asks for human land here");
+        assert_eq!(b.caret, None);
+        let _rx = ask_in(&mut app, "ship it?");
+        let b = book(&app, &Input::new(), 40);
+        assert!(!b.lines.iter().any(|l| l.to_string().contains("land here")));
+        assert!(b.caret.is_some());
+    }
+
+    #[test]
+    fn sent_words_are_solid_and_the_word_in_progress_is_dim() {
+        let mut app = book_app();
+        app.nametags = crate::config::NametagMode::Standout;
+        let _rx = ask_in(&mut app, "ship it?");
+        let ask = app.focused_ask().unwrap();
+        ask.draft.insert_str("yes we");
+        ask.flush();
+        let b = book(&app, &Input::new(), 40);
+        let row = &b.lines[1];
+        assert_eq!(row.spans[0].content, "yes ");
+        assert_eq!(row.spans[1].content, "we");
+        assert_eq!(row.spans[1].style.fg, Some(Color::DarkGray));
+        assert_eq!(b.caret, Some((1, 6)));
+    }
+
+    #[test]
+    fn an_ask_sits_where_it_arrived_in_the_flow() {
+        let mut app = book_app();
+        app.nametags = crate::config::NametagMode::Standout;
+        app.push_user("first".into(), vec![]);
+        let _rx = ask_in(&mut app, "ship it?");
+        app.push_user("second".into(), vec![]);
+        app.focus = None;
+        let text: Vec<String> = book(&app, &Input::new(), 40).lines.iter().map(|l| l.to_string()).collect();
+        let at = |s: &str| text.iter().position(|l| l.starts_with(s)).unwrap();
+        assert!(at("second") < at("ship it?"));
+        assert!(at("ship it?") < at("first"));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use unicode_width::UnicodeWidthStr;
 pub struct Input {
     pub text: String,
     pub col: usize,
+    pub lock: usize,
 }
 
 impl Input {
@@ -55,7 +56,7 @@ impl Input {
     }
 
     pub fn backspace(&mut self) {
-        if self.col == 0 {
+        if self.col <= self.lock {
             return;
         }
         let prev = self.grapheme_byte(self.col - 1);
@@ -74,7 +75,7 @@ impl Input {
     }
 
     pub fn move_left(&mut self) {
-        if self.col > 0 {
+        if self.col > self.lock {
             self.col -= 1;
         }
     }
@@ -86,7 +87,7 @@ impl Input {
     }
 
     pub fn home(&mut self) {
-        self.col = 0;
+        self.col = self.lock;
     }
 
     pub fn end(&mut self) {
@@ -99,18 +100,19 @@ impl Input {
     }
 
     pub fn kill_to_start(&mut self) {
+        let from = self.grapheme_byte(self.lock);
         let here = self.grapheme_byte(self.col);
-        self.text.replace_range(..here, "");
-        self.col = 0;
+        self.text.replace_range(from..here, "");
+        self.col = self.lock;
     }
 
     pub fn kill_prev_word(&mut self) {
         let graphemes: Vec<&str> = self.text.graphemes(true).collect();
         let mut target = self.col;
-        while target > 0 && graphemes[target - 1].chars().all(|c| c.is_whitespace()) {
+        while target > self.lock && graphemes[target - 1].chars().all(|c| c.is_whitespace()) {
             target -= 1;
         }
-        while target > 0 && graphemes[target - 1].chars().any(|c| !c.is_whitespace()) {
+        while target > self.lock && graphemes[target - 1].chars().any(|c| !c.is_whitespace()) {
             target -= 1;
         }
         while self.col > target {
@@ -131,6 +133,7 @@ impl Input {
     pub fn take(&mut self) -> String {
         let out = std::mem::take(&mut self.text);
         self.col = 0;
+        self.lock = 0;
         out
     }
 
@@ -228,6 +231,25 @@ mod tests {
         i.insert_paste("XY");
         assert_eq!(i.text, "aXYb");
         assert_eq!(i.col, 3);
+    }
+
+    #[test]
+    fn a_locked_prefix_stays_put() {
+        let mut i = Input::new();
+        i.insert_str("sent word");
+        i.lock = 5;
+        i.home();
+        assert_eq!(i.col, 5);
+        i.backspace();
+        i.move_left();
+        assert_eq!((i.text.as_str(), i.col), ("sent word", 5));
+        i.end();
+        i.kill_prev_word();
+        i.kill_prev_word();
+        assert_eq!(i.text, "sent ");
+        i.insert_str("more");
+        i.kill_to_start();
+        assert_eq!((i.text.as_str(), i.col), ("sent ", 5));
     }
 
     #[test]

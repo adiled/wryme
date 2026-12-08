@@ -1,6 +1,18 @@
 #[cfg(unix)]
 pub mod hub;
 
+pub const HUB_PORT: u16 = 9630;
+const PAGES_ORIGIN: &str = "https://adiled.github.io";
+
+pub fn allowed_origin(origin: &str) -> bool {
+    origin == PAGES_ORIGIN
+        || ["http://127.0.0.1", "http://localhost"].iter().any(|h| {
+            origin
+                .strip_prefix(h)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::hash_map::DefaultHasher;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,6 +41,40 @@ type Pending = Vec<(u64, tokio::sync::oneshot::Sender<serde_json::Value>)>;
 static PENDING: std::sync::Mutex<Pending> = std::sync::Mutex::new(Vec::new());
 #[cfg(unix)]
 static NEXT_REQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(unix)]
+static SERVING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(unix)]
+type Hears = tokio::sync::mpsc::UnboundedSender<crate::ask::Inbound>;
+
+#[cfg(unix)]
+fn to_hub(msg: serde_json::Value) {
+    if let Some(link) = LINK.lock().ok().and_then(|l| l.clone()) {
+        let _ = link.send(msg.to_string());
+    }
+}
+
+#[cfg(unix)]
+pub fn set_serving(models: Vec<String>) {
+    let changed = SERVING
+        .lock()
+        .map(|mut s| {
+            let changed = *s != models;
+            *s = models.clone();
+            changed
+        })
+        .unwrap_or(false);
+    if changed {
+        to_hub(serde_json::json!({ "serve": models }));
+    }
+}
+
+#[cfg(unix)]
+pub fn say(key: &str, said: crate::ask::Said) {
+    to_hub(match said {
+        crate::ask::Said::Words(words) => serde_json::json!({ "say": key, "words": words }),
+        crate::ask::Said::Done => serde_json::json!({ "done": key }),
+    });
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Note {
@@ -158,7 +204,7 @@ pub fn active() -> Vec<String> {
 }
 
 #[cfg(unix)]
-pub fn ensure_reader(id: &str, guests: Guests) {
+pub fn ensure_reader(id: &str, guests: Guests, hears: Hears) {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
@@ -169,7 +215,7 @@ pub fn ensure_reader(id: &str, guests: Guests) {
             if let Some(path) = hub_path()
                 && let Ok(stream) = tokio::net::UnixStream::connect(&path).await
             {
-                link(stream, &id, &guests).await;
+                link(stream, &id, &guests, &hears).await;
             }
             set_roster("[]");
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -178,12 +224,14 @@ pub fn ensure_reader(id: &str, guests: Guests) {
 }
 
 #[cfg(unix)]
-async fn link(stream: tokio::net::UnixStream, id: &str, guests: &Guests) {
+async fn link(stream: tokio::net::UnixStream, id: &str, guests: &Guests, hears: &Hears) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let (r, mut w) = stream.into_split();
     let mut lines = tokio::io::BufReader::new(r).lines();
     let (out, mut outbox) = tokio::sync::mpsc::unbounded_channel::<String>();
     let _ = out.send(serde_json::json!({ "claim": id }).to_string());
+    let serving = SERVING.lock().map(|s| s.clone()).unwrap_or_default();
+    let _ = out.send(serde_json::json!({ "serve": serving }).to_string());
     if let Ok(mut l) = LINK.lock() {
         *l = Some(out);
     }
@@ -197,7 +245,7 @@ async fn link(stream: tokio::net::UnixStream, id: &str, guests: &Guests) {
             }
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break };
-                inbound(&line, guests);
+                inbound(&line, guests, hears);
             }
         }
     }
@@ -210,10 +258,14 @@ async fn link(stream: tokio::net::UnixStream, id: &str, guests: &Guests) {
 }
 
 #[cfg(unix)]
-fn inbound(line: &str, guests: &Guests) {
+fn inbound(line: &str, guests: &Guests, hears: &Hears) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
         return;
     };
+    if let Some(heard) = heard(&v) {
+        let _ = hears.send(heard);
+        return;
+    }
     if let Some(r) = v.get("roster") {
         set_roster(&r.to_string());
         return;
@@ -244,6 +296,16 @@ fn inbound(line: &str, guests: &Guests) {
         text: text.to_string(),
         reply_to: field("reply_to").unwrap_or_default(),
     });
+}
+
+#[cfg(unix)]
+fn heard(v: &serde_json::Value) -> Option<crate::ask::Inbound> {
+    use crate::ask::Inbound;
+    if let Some(a) = v.get("ask") {
+        return serde_json::from_value(a.clone()).ok().map(Inbound::Ask);
+    }
+    let key = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    key("taken").map(Inbound::Taken).or_else(|| key("gone").map(Inbound::Gone))
 }
 
 #[cfg(not(any(unix, target_arch = "wasm32")))]
@@ -342,13 +404,38 @@ mod tests {
     #[test]
     fn inbound_notes_and_answers_both_reach_the_app() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        inbound(r#"{"hello":true,"you":"bb02"}"#, &tx);
-        inbound(r#"{"from":"aa01","id":"m4","text":"knock"}"#, &tx);
-        inbound(r#"{"from":"aa01","id":"m5","text":"noon","reply_to":"mtest9"}"#, &tx);
+        let (hears, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        inbound(r#"{"hello":true,"you":"bb02"}"#, &tx, &hears);
+        inbound(r#"{"from":"aa01","id":"m4","text":"knock"}"#, &tx, &hears);
+        inbound(r#"{"from":"aa01","id":"m5","text":"noon","reply_to":"mtest9"}"#, &tx, &hears);
         let note = rx.try_recv().unwrap();
         assert_eq!((note.from.as_str(), note.id.as_str(), note.text.as_str()), ("aa01", "m4", "knock"));
         assert!(note.reply_to.is_empty());
         assert_eq!(rx.try_recv().unwrap().reply_to, "mtest9");
+        assert!(rx.try_recv().is_err());
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asks_and_their_fate_reach_the_app_apart_from_notes() {
+        use crate::ask::Inbound;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (hears, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        inbound(r#"{"ask":{"key":"a3","model":"human","from":"planner","prompt":"hi?"}}"#, &tx, &hears);
+        inbound(r#"{"taken":"a3"}"#, &tx, &hears);
+        inbound(r#"{"gone":"a4"}"#, &tx, &hears);
+        assert_eq!(
+            heard.try_recv().unwrap(),
+            Inbound::Ask(crate::ask::Question {
+                key: "a3".into(),
+                model: "human".into(),
+                from: "planner".into(),
+                prompt: "hi?".into(),
+            })
+        );
+        assert_eq!(heard.try_recv().unwrap(), Inbound::Taken("a3".into()));
+        assert_eq!(heard.try_recv().unwrap(), Inbound::Gone("a4".into()));
         assert!(rx.try_recv().is_err());
     }
 

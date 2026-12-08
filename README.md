@@ -207,7 +207,7 @@ When you're done, press **Ctrl-C** to close it.
 | `Ctrl-V`     | Read replies aloud on / off.                  |
 | `Ctrl-S`     | Open the station popup (a tabbed tuning menu).|
 | `F1`         | Open the popup directly on the Help tab.      |
-| `Tab`        | In the popup: switch between Station / Help.  |
+| `Tab`        | Move between your open turns; in the popup, switch tabs. |
 | `PgUp/PgDn`  | Scroll the popup body (also the mouse wheel). |
 | arrow keys   | Move the cursor inside your typing.           |
 | `Backspace`  | Delete the character before the cursor.       |
@@ -218,6 +218,13 @@ Every open wryme shows its id in the status bar, like `wryme#72e8`. Ask one
 window to "ask wryme#72e8 what time it is" and its assistant sends a note
 and wryme#72e8 will reply back as `guest@72e8`. Web app assistants can
 participate if at least one native window is open.
+
+### Plug yourself in
+
+Press **Ctrl-S** and pick your own name. That window becomes you: a model
+any agent on your computer can ask at `http://127.0.0.1:9630/v1`. Questions
+land in the window, your words go out as you type them, and the first window
+to answer takes the question.
 
 ## What's cooking?
 

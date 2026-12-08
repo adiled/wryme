@@ -335,7 +335,7 @@ pub fn pick(
     }
     if let Some(model) = shops
         .iter()
-        .filter(|s| s.name != DEMO)
+        .filter(|s| s.name != DEMO && s.protocol != crate::shop::Protocol::Served)
         .find_map(|s| s.models.first())
     {
         return Ok((

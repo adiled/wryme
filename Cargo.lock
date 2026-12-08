@@ -4518,6 +4518,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "gloo-timers",
+ "httparse",
  "js-sys",
  "jsonschema",
  "parquet",

@@ -24,6 +24,7 @@ pub enum Protocol {
     Demo,
     ChatCompletions,
     Responses,
+    Served,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +58,7 @@ impl Shop {
     }
 
     pub fn may_take(&self, model: &str) -> bool {
-        self.protocol != Protocol::Demo
+        !matches!(self.protocol, Protocol::Demo | Protocol::Served)
             && (self.limit.is_empty() || self.limit.iter().any(|m| m == model))
     }
 }
@@ -71,6 +72,7 @@ struct ShopsFile {
 #[derive(Debug, Deserialize)]
 struct ShopDef {
     name: String,
+    #[serde(default)]
     url: String,
     key: Option<String>,
     #[serde(default)]
@@ -83,6 +85,8 @@ struct ShopDef {
     models: Vec<String>,
     #[serde(default)]
     headers: HashMap<String, String>,
+    #[serde(default)]
+    serve: bool,
 }
 
 impl ShopDef {
@@ -120,13 +124,57 @@ pub fn load_all() -> Result<Vec<Shop>> {
         out.push(env_shop);
     }
 
-    if let Some(text) = crate::config::shops_text() {
-        let parsed: ShopsFile = toml::from_str(&text).context("parsing shops.toml")?;
-        for def in parsed.shop {
-            out.push(def.resolve());
+    let defs = match crate::config::shops_text() {
+        Some(text) => toml::from_str::<ShopsFile>(&text).context("parsing shops.toml")?.shop,
+        None => Vec::new(),
+    };
+    let (served, called): (Vec<ShopDef>, Vec<ShopDef>) = defs.into_iter().partition(|d| d.serve);
+    for def in called {
+        if def.url.is_empty() {
+            return Err(anyhow!("shop '{}' in shops.toml needs a url", def.name));
         }
+        out.push(def.resolve());
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    out.extend(served_shops(served, &login()));
+    #[cfg(target_arch = "wasm32")]
+    let _ = served;
     Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn login() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "me".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn served_shops(defs: Vec<ShopDef>, login: &str) -> Vec<Shop> {
+    let serve = |name: String, key: String, models: Vec<String>| {
+        let models = if models.is_empty() { vec![login.to_string()] } else { models };
+        Shop {
+            name,
+            url: String::new(),
+            key,
+            protocol: Protocol::Served,
+            window: WindowMode::Full,
+            limit: models.clone(),
+            models,
+            headers: HashMap::new(),
+        }
+    };
+    if defs.is_empty() {
+        return vec![serve("me".into(), String::new(), Vec::new())];
+    }
+    defs.into_iter()
+        .map(|d| {
+            let shop = d.resolve();
+            serve(shop.name, shop.key, shop.models)
+        })
+        .collect()
 }
 
 fn from_env() -> Option<Shop> {
@@ -200,8 +248,15 @@ pub fn candidates(shops: &[Shop], model: &str, first: &str) -> Vec<Shop> {
     out
 }
 
+pub fn settled<'a>(shops: &'a [Shop], memory: &Memory, model: &str) -> Option<&'a Shop> {
+    shops
+        .iter()
+        .find(|s| s.protocol == Protocol::Served && s.lists(model))
+        .or_else(|| known(shops, memory, model))
+}
+
 pub fn choose(shops: &[Shop], memory: &Memory, model: &str, current: &str) -> Option<Shop> {
-    known(shops, memory, model)
+    settled(shops, memory, model)
         .cloned()
         .or_else(|| candidates(shops, model, current).into_iter().next())
 }
@@ -250,7 +305,7 @@ pub async fn discover_all(shops: &mut [Shop]) {
     futures_util::future::join_all(
         shops
             .iter_mut()
-            .filter(|s| s.protocol != Protocol::Demo)
+            .filter(|s| !matches!(s.protocol, Protocol::Demo | Protocol::Served))
             .map(|shop| async move {
                 match crate::platform::timeout(DISCOVERY_TIMEOUT, discover_models(shop, http)).await {
                     Some(Ok(())) => {}
@@ -345,6 +400,53 @@ fn tool_name(def: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn served_from(text: &str, login: &str) -> Vec<Shop> {
+        let parsed: ShopsFile = toml::from_str(text).unwrap();
+        served_shops(parsed.shop.into_iter().filter(|d| d.serve).collect(), login)
+    }
+
+    #[test]
+    fn a_served_shop_is_kept_apart_from_the_shops_wryme_calls() {
+        let text = r#"
+[[shop]]
+name = "openai"
+url = "https://api.openai.com/v1"
+
+[[shop]]
+name = "desk"
+serve = true
+models = ["human"]
+key = "k"
+"#;
+        let served = served_from(text, "someone");
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0].name, "desk");
+        assert_eq!(served[0].models, ["human"]);
+        assert_eq!(served[0].key, "k");
+        assert_eq!(served[0].protocol, Protocol::Served);
+        assert!(!served[0].may_take("human"));
+        let parsed: ShopsFile = toml::from_str(text).unwrap();
+        assert_eq!(parsed.shop.iter().filter(|d| !d.serve).count(), 1);
+    }
+
+    #[test]
+    fn a_model_you_serve_picks_your_served_shop_over_one_that_lists_it_first() {
+        let flower = shop("hum", &["human"], &[]);
+        let me = Shop { protocol: Protocol::Served, ..shop("me", &["human"], &["human"]) };
+        let chosen = choose(&[flower, me], &Memory::default(), "human", "hum").unwrap();
+        assert_eq!(chosen.name, "me");
+    }
+
+    #[test]
+    fn with_no_served_shop_you_are_served_on_the_hub_by_login() {
+        let served = served_from("", "someone");
+        assert_eq!(served.len(), 1);
+        assert!(served[0].key.is_empty());
+        assert_eq!(served[0].models, ["someone"]);
+        let named = served_from("[[shop]]\nname = \"me\"\nserve = true\n", "someone");
+        assert_eq!(named[0].models, ["someone"]);
+    }
+
     #[test]
     fn public_or_missing_key_is_anonymous() {
         assert!(!should_send_auth(""));
@@ -372,6 +474,7 @@ mod tests {
             window: None,
             models: vec![],
             headers: HashMap::new(),
+            serve: false,
         };
         assert_eq!(def(None).resolve().protocol, Protocol::Responses);
         assert_eq!(
@@ -391,6 +494,7 @@ mod tests {
             window,
             models: vec![],
             headers: std::collections::HashMap::new(),
+            serve: false,
         };
         assert_eq!(def(None).resolve().window, WindowMode::Full);
         assert_eq!(def(Some("warm".into())).resolve().window, WindowMode::Warm);
