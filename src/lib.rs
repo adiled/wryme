@@ -131,7 +131,7 @@ where
     #[cfg(unix)]
     let mut tick: u64 = 0;
     #[cfg(unix)]
-    let served = shop::load_served();
+    let served: Vec<shop::Shop> = app.shops.iter().filter(|s| s.protocol == shop::Protocol::Served).cloned().collect();
 
     loop {
         terminal
@@ -194,7 +194,6 @@ where
                 let _ = (key, said);
             }
             _ = platform::sleep(std::time::Duration::from_millis(250)) => {
-                app.check_asks();
                 app.serving = app.being().map(str::to_string).into_iter().collect();
                 #[cfg(unix)]
                 crate::windows::set_serving(app.serving.clone());

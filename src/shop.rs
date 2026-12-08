@@ -89,13 +89,6 @@ struct ShopDef {
     serve: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Served {
-    pub name: String,
-    pub key: String,
-    pub models: Vec<String>,
-}
-
 impl ShopDef {
     fn resolve(self) -> Shop {
         let key = match (self.key, self.key_env) {
@@ -131,33 +124,25 @@ pub fn load_all() -> Result<Vec<Shop>> {
         out.push(env_shop);
     }
 
-    if let Some(text) = crate::config::shops_text() {
-        let parsed: ShopsFile = toml::from_str(&text).context("parsing shops.toml")?;
-        for def in parsed.shop.into_iter().filter(|d| !d.serve) {
-            if def.url.is_empty() {
-                return Err(anyhow!("shop '{}' in shops.toml needs a url", def.name));
-            }
-            out.push(def.resolve());
+    let defs = match crate::config::shops_text() {
+        Some(text) => toml::from_str::<ShopsFile>(&text).context("parsing shops.toml")?.shop,
+        None => Vec::new(),
+    };
+    let (served, called): (Vec<ShopDef>, Vec<ShopDef>) = defs.into_iter().partition(|d| d.serve);
+    for def in called {
+        if def.url.is_empty() {
+            return Err(anyhow!("shop '{}' in shops.toml needs a url", def.name));
         }
+        out.push(def.resolve());
     }
     #[cfg(not(target_arch = "wasm32"))]
-    out.extend(load_served().into_iter().map(|s| Shop {
-        name: s.name,
-        url: String::new(),
-        key: String::new(),
-        protocol: Protocol::Served,
-        window: WindowMode::Full,
-        limit: s.models.clone(),
-        models: s.models,
-        headers: HashMap::new(),
-    }));
+    out.extend(served_shops(served, &login()));
+    #[cfg(target_arch = "wasm32")]
+    let _ = served;
     Ok(out)
 }
 
-pub fn load_served() -> Vec<Served> {
-    served_from(crate::config::shops_text().as_deref().unwrap_or(""), &login())
-}
-
+#[cfg(not(target_arch = "wasm32"))]
 fn login() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
@@ -166,26 +151,28 @@ fn login() -> String {
         .unwrap_or_else(|| "me".into())
 }
 
-fn served_from(text: &str, login: &str) -> Vec<Served> {
-    let declared: Vec<ShopDef> = toml::from_str::<ShopsFile>(text)
-        .map(|p| p.shop.into_iter().filter(|d| d.serve).collect())
-        .unwrap_or_default();
-    if declared.is_empty() {
-        return vec![Served {
-            name: "me".into(),
-            key: String::new(),
-            models: vec![login.to_string()],
-        }];
+#[cfg(not(target_arch = "wasm32"))]
+fn served_shops(defs: Vec<ShopDef>, login: &str) -> Vec<Shop> {
+    let serve = |name: String, key: String, models: Vec<String>| {
+        let models = if models.is_empty() { vec![login.to_string()] } else { models };
+        Shop {
+            name,
+            url: String::new(),
+            key,
+            protocol: Protocol::Served,
+            window: WindowMode::Full,
+            limit: models.clone(),
+            models,
+            headers: HashMap::new(),
+        }
+    };
+    if defs.is_empty() {
+        return vec![serve("me".into(), String::new(), Vec::new())];
     }
-    declared
-        .into_iter()
+    defs.into_iter()
         .map(|d| {
             let shop = d.resolve();
-            Served {
-                models: if shop.models.is_empty() { vec![login.to_string()] } else { shop.models },
-                name: shop.name,
-                key: shop.key,
-            }
+            serve(shop.name, shop.key, shop.models)
         })
         .collect()
 }
@@ -413,6 +400,11 @@ fn tool_name(def: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn served_from(text: &str, login: &str) -> Vec<Shop> {
+        let parsed: ShopsFile = toml::from_str(text).unwrap();
+        served_shops(parsed.shop.into_iter().filter(|d| d.serve).collect(), login)
+    }
+
     #[test]
     fn a_served_shop_is_kept_apart_from_the_shops_wryme_calls() {
         let text = r#"
@@ -431,6 +423,8 @@ key = "k"
         assert_eq!(served[0].name, "desk");
         assert_eq!(served[0].models, ["human"]);
         assert_eq!(served[0].key, "k");
+        assert_eq!(served[0].protocol, Protocol::Served);
+        assert!(!served[0].may_take("human"));
         let parsed: ShopsFile = toml::from_str(text).unwrap();
         assert_eq!(parsed.shop.iter().filter(|d| !d.serve).count(), 1);
     }

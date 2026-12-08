@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -11,20 +12,22 @@ pub enum Said {
 
 pub type Reply = UnboundedSender<(String, Said)>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Inbound {
-    Ask { key: String, model: String, from: String, prompt: String },
-    Taken(String),
-    Gone(String),
-}
-
-#[derive(Debug)]
-pub struct Asked {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    #[serde(default)]
     pub key: String,
     pub model: String,
+    #[serde(default)]
     pub from: String,
+    #[serde(default)]
     pub prompt: String,
-    pub reply: Reply,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inbound {
+    Ask(Question),
+    Taken(String),
+    Gone(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,11 +40,8 @@ pub enum State {
 #[derive(Debug)]
 pub struct Ask {
     pub id: u64,
-    pub key: String,
     pub at: usize,
-    pub from: String,
-    pub model: String,
-    pub prompt: String,
+    pub question: Question,
     pub timestamp: String,
     pub draft: Input,
     pub state: State,
@@ -49,18 +49,15 @@ pub struct Ask {
 }
 
 impl Ask {
-    pub fn new(id: u64, at: usize, timestamp: String, asked: Asked) -> Self {
+    pub fn new(id: u64, at: usize, timestamp: String, question: Question, reply: Reply) -> Self {
         Self {
             id,
-            key: asked.key,
             at,
-            from: asked.from,
-            model: asked.model,
-            prompt: asked.prompt,
+            question,
             timestamp,
             draft: Input::new(),
             state: State::Open,
-            reply: asked.reply,
+            reply,
         }
     }
 
@@ -69,7 +66,7 @@ impl Ask {
     }
 
     fn say(&mut self, said: Said) {
-        if self.reply.send((self.key.clone(), said)).is_err() {
+        if self.reply.send((self.question.key.clone(), said)).is_err() {
             self.state = State::Gone;
         }
     }
@@ -108,12 +105,6 @@ impl Ask {
         }
         true
     }
-
-    pub fn check(&mut self) {
-        if self.is_open() && self.reply.is_closed() {
-            self.state = State::Gone;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -123,14 +114,13 @@ mod tests {
 
     fn ask() -> (Ask, mpsc::UnboundedReceiver<(String, Said)>) {
         let (reply, rx) = mpsc::unbounded_channel();
-        let asked = Asked {
+        let question = Question {
             key: "a1".into(),
             model: "human".into(),
             from: "prompter".into(),
             prompt: "hi?".into(),
-            reply,
         };
-        (Ask::new(1, 0, "12:00".into(), asked), rx)
+        (Ask::new(1, 0, "12:00".into(), question, reply), rx)
     }
 
     fn drain(rx: &mut mpsc::UnboundedReceiver<(String, Said)>) -> Vec<Said> {
@@ -187,13 +177,5 @@ mod tests {
         assert!(!a.finish());
         assert!(drain(&mut rx).is_empty());
         assert!(a.is_open());
-    }
-
-    #[test]
-    fn a_prompter_that_left_makes_the_ask_gone() {
-        let (mut a, rx) = ask();
-        drop(rx);
-        a.check();
-        assert_eq!(a.state, State::Gone);
     }
 }

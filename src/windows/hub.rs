@@ -48,18 +48,17 @@ impl Desk {
         }
     }
 
-    fn ask(&mut self, p: crate::serve::Prompt) {
-        let key = format!("a{}", self.seat());
-        let msg = serde_json::json!({"ask": {"key": key, "model": p.model, "from": p.from, "prompt": p.prompt}})
-            .to_string();
+    fn ask(&mut self, (mut question, reply): crate::serve::Prompt) {
+        question.key = format!("a{}", self.seat());
+        let msg = serde_json::json!({ "ask": question }).to_string();
         let mut told = false;
         for (models, tx) in self.seats.values() {
-            if models.contains(&p.model) {
+            if models.contains(&question.model) {
                 told |= tx.send(msg.clone()).is_ok();
             }
         }
         if told {
-            self.asks.insert(key, Pending { reply: p.reply, owner: None });
+            self.asks.insert(question.key, Pending { reply, owner: None });
         }
     }
 
@@ -107,7 +106,7 @@ impl Desk {
     }
 }
 
-fn serving(shops: Vec<crate::shop::Served>, desk: &Desks) -> Option<crate::serve::Serving> {
+fn serving(shops: Vec<crate::shop::Shop>, desk: &Desks) -> Option<crate::serve::Serving> {
     if shops.is_empty() {
         return None;
     }
@@ -142,7 +141,7 @@ fn temp_id() -> String {
     format!("w{n}")
 }
 
-pub fn spawn_volunteer(shops: Vec<crate::shop::Served>) -> Option<std::thread::JoinHandle<()>> {
+pub fn spawn_volunteer(shops: Vec<crate::shop::Shop>) -> Option<std::thread::JoinHandle<()>> {
     if VOLUNTEER.swap(true, Ordering::SeqCst) {
         return None;
     }
@@ -157,7 +156,7 @@ pub fn spawn_volunteer(shops: Vec<crate::shop::Served>) -> Option<std::thread::J
     }))
 }
 
-async fn serve(port: u16, shops: Vec<crate::shop::Served>) {
+async fn serve(port: u16, shops: Vec<crate::shop::Shop>) {
     let Ok(tcp) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await else {
         return;
     };
@@ -466,7 +465,7 @@ mod tests {
         Some(r.iter().any(|x| x == id))
     }
 
-    async fn test_hub(tag: &str, shops: Vec<crate::shop::Served>) -> (std::path::PathBuf, u16) {
+    async fn test_hub(tag: &str, shops: Vec<crate::shop::Shop>) -> (std::path::PathBuf, u16) {
         let dir = std::env::temp_dir().join(format!("wryme_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -542,11 +541,12 @@ mod tests {
         got
     }
 
-    fn me() -> Vec<crate::shop::Served> {
-        vec![crate::shop::Served {
+    fn me() -> Vec<crate::shop::Shop> {
+        vec![crate::shop::Shop {
             name: "me".into(),
-            key: String::new(),
+            protocol: crate::shop::Protocol::Served,
             models: vec!["human".into()],
+            ..crate::shop::Shop::demo()
         }]
     }
 
@@ -565,6 +565,19 @@ mod tests {
         assert!(page.starts_with("HTTP/1.1 403"), "{page}");
         assert!(ws(port, "http://127.0.0.1:8080").await.is_ok());
         assert!(ws(port, "https://evil.example").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_keyed_shop_turns_away_callers_without_its_key() {
+        let keyed = vec![crate::shop::Shop { key: "k".into(), ..me().remove(0) }];
+        let (dir, port) = test_hub("hubkey", keyed).await;
+        let mut w = raw(&dir, "gg01").await;
+        w.say(serde_json::json!({"serve": ["human"]})).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let bare = http(port, "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(bare.starts_with("HTTP/1.1 401"), "{bare}");
+        let keyed = http(port, "GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\n\r\n").await;
+        assert!(keyed.starts_with("HTTP/1.1 200") && keyed.contains("\"human\""), "{keyed}");
     }
 
     #[tokio::test]

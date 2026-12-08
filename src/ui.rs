@@ -457,7 +457,8 @@ fn push_message(
     let role_text = match (&msg.role, &msg.guest) {
         (Role::User, Some(from)) => format!("guest@{from}"),
         (Role::User, None) => "you".to_string(),
-        (Role::Assistant, _) => "assistant".to_string(),
+        (Role::Assistant, Some(from)) => from.clone(),
+        (Role::Assistant, None) => "assistant".to_string(),
     };
     let start = out.len();
 
@@ -607,6 +608,9 @@ fn inline_icon(msg: &Message) -> (&'static str, bool) {
     if msg.role == Role::User {
         return (USER_MARK, false);
     }
+    if msg.guest.is_some() {
+        return (ASK_MARK, false);
+    }
     if !msg.streaming {
         return ("⌃", false);
     }
@@ -671,7 +675,10 @@ fn push_message_inlined(
     if has_reply {
         match msg.role {
             Role::Assistant => {
-                for line in crate::md::render(&msg.content, cursor_in_reply) {
+                for (i, mut line) in crate::md::render(&msg.content, cursor_in_reply).into_iter().enumerate() {
+                    if let (0, Some(from)) = (i, &msg.guest) {
+                        line.spans.insert(0, Span::styled(format!("@{from} "), Style::default().fg(role_color)));
+                    }
                     rows.extend(wrap_line(line, text_w));
                 }
             }
@@ -887,88 +894,26 @@ fn push_ask(
         }
         State::Answered | State::Gone => {
             if !said.is_empty() {
-                let answer = Message {
-                    role: Role::User,
-                    content: said.to_string(),
-                    images: Vec::new(),
-                    guest: None,
-                    brain: String::new(),
-                    heart: String::new(),
-                    streaming: false,
-                    waiting: false,
-                    timestamp: String::new(),
-                    phase: Phase::Streaming,
-                    current_tool: None,
-                    turn_id: 0,
-                    tool_events: Vec::new(),
-                };
+                let answer = Message::plain(Role::User, said.to_string());
                 push_message(out, &answer, width, app.accent, app.nametags, false);
             }
             if ask.state == State::Gone {
-                out.push(Line::from(Span::styled(format!("{} left before the answer", ask.from), dim)));
+                out.push(Line::from(Span::styled(format!("{} left before the answer", ask.question.from), dim)));
             }
         }
     }
     out.push(Line::from(""));
-    push_prompt(out, ask, width, app.accent, app.nametags);
+    let prompt = Message {
+        guest: Some(ask.question.from.clone()),
+        timestamp: ask.timestamp.clone(),
+        ..Message::plain(Role::Assistant, ask.question.prompt.clone())
+    };
+    push_message(out, &prompt, width, app.accent, app.nametags, false);
     out.push(Line::from(""));
     caret
 }
 
 const ASK_MARK: &str = "?";
-
-fn push_prompt(
-    out: &mut Vec<Line<'static>>,
-    ask: &crate::ask::Ask,
-    width: u16,
-    accent: Color,
-    nametags: crate::config::NametagMode,
-) {
-    let width = width as usize;
-    let dim = Style::default().fg(Color::DarkGray);
-    let asker = Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD);
-    let body = if ask.prompt.trim().is_empty() {
-        vec![Line::from(Span::styled("(no words)", dim))]
-    } else {
-        crate::md::render(&ask.prompt, false)
-    };
-    if nametags != crate::config::NametagMode::Inlined {
-        let left = format!("{}  asks {}", ask.from, ask.model);
-        let pad = width.saturating_sub(UnicodeWidthStr::width(left.as_str()) + UnicodeWidthStr::width(ask.timestamp.as_str())).max(1);
-        out.push(Line::from(vec![
-            Span::styled(ask.from.clone(), asker),
-            Span::styled(format!("  asks {}", ask.model), dim),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(ask.timestamp.clone(), dim),
-        ]));
-        out.extend(body);
-        return;
-    }
-    let right = ask.timestamp.as_str();
-    let right_w = INLINE_RIGHT.max(UnicodeWidthStr::width(right) + 1);
-    let text_w = width.saturating_sub(INLINE_LEFT + right_w).max(1);
-    let mut rows: Vec<Line<'static>> = Vec::new();
-    for (i, line) in body.into_iter().enumerate() {
-        let mut spans = line.spans;
-        if i == 0 {
-            spans.insert(0, Span::styled(format!("@{} ", ask.from), Style::default().fg(accent)));
-        }
-        rows.extend(wrap_line(Line::from(spans), text_w));
-    }
-    for (i, row) in rows.into_iter().enumerate() {
-        let row_w = row.width();
-        let mut spans = vec![
-            Span::styled(if i == 0 { ASK_MARK } else { "" }, asker),
-            Span::raw(" ".repeat(if i == 0 { INLINE_LEFT - 1 } else { INLINE_LEFT })),
-        ];
-        spans.extend(row.spans);
-        if i == 0 {
-            spans.push(Span::raw(" ".repeat(width.saturating_sub(INLINE_LEFT + row_w + UnicodeWidthStr::width(right)).max(1))));
-            spans.push(Span::styled(right.to_string(), dim));
-        }
-        out.push(Line::from(spans));
-    }
-}
 
 fn turn_open(app: &App, input: &Input) -> bool {
     !app.in_flight || !input.text.is_empty()
@@ -994,21 +939,7 @@ fn head_lines(app: &App, input: &Input, width: u16) -> (Vec<Line<'static>>, Opti
     });
     let caret = caret.filter(|_| focused);
     if !app.awaiting.is_empty() {
-        let phantom = Message {
-            role: Role::User,
-            content: app.awaiting.clone(),
-            images: Vec::new(),
-            guest: None,
-            brain: String::new(),
-            heart: String::new(),
-            streaming: false,
-            waiting: true,
-            timestamp: String::new(),
-            phase: Phase::Streaming,
-            current_tool: None,
-            turn_id: 0,
-            tool_events: Vec::new(),
-        };
+        let phantom = Message { waiting: true, ..Message::plain(Role::User, app.awaiting.clone()) };
         push_message(&mut out, &phantom, width, app.accent, app.nametags, false);
         out.push(Line::from(""));
     }
@@ -1379,7 +1310,8 @@ mod tests {
     fn ask_in(app: &mut App, prompt: &str) -> tokio::sync::mpsc::UnboundedReceiver<(String, crate::ask::Said)> {
         let (reply, rx) = tokio::sync::mpsc::unbounded_channel();
         app.take_ask(
-            crate::ask::Asked { key: "a1".into(), model: "human".into(), from: "planner".into(), prompt: prompt.into(), reply },
+            crate::ask::Question { key: "a1".into(), model: "human".into(), from: "planner".into(), prompt: prompt.into() },
+            reply,
             true,
         );
         rx
@@ -1393,7 +1325,7 @@ mod tests {
         let b = book(&app, &Input::new(), 40);
         let text: Vec<String> = b.lines.iter().map(|l| l.to_string()).collect();
         assert_eq!(text[0], "you");
-        assert!(text[3].starts_with("planner  asks human"), "{text:?}");
+        assert!(text[3].starts_with("planner"), "{text:?}");
         assert_eq!(text[4], "ship it?");
         assert_eq!(b.caret, Some((1, 0)));
         app.focus = None;

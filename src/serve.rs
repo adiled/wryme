@@ -6,8 +6,8 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::ask::Said;
-use crate::shop::Served;
+use crate::ask::{Question, Said};
+use crate::shop::Shop;
 
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const MAX_HEAD: usize = 64 * 1024;
@@ -15,19 +15,13 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 
 pub const HUB_BASE: &str = "/v1";
 
-#[derive(Debug)]
-pub struct Prompt {
-    pub model: String,
-    pub from: String,
-    pub prompt: String,
-    pub reply: UnboundedSender<Said>,
-}
+pub type Prompt = (Question, UnboundedSender<Said>);
 
 pub type Live = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Serving {
-    pub shops: Vec<Served>,
+    pub shops: Vec<Shop>,
     pub prompts: UnboundedSender<Prompt>,
     pub live: Live,
 }
@@ -67,36 +61,33 @@ struct Request {
 }
 
 async fn read_request(rd: &mut BufReader<OwnedReadHalf>) -> anyhow::Result<Request> {
-    let mut head = String::new();
+    let mut head = Vec::new();
     loop {
         let before = head.len();
-        if rd.read_line(&mut head).await? == 0 {
+        if rd.read_until(b'\n', &mut head).await? == 0 {
             anyhow::bail!("closed before the head ended");
         }
         if head.len() > MAX_HEAD {
             anyhow::bail!("head too large");
         }
-        if head[before..].trim().is_empty() {
+        if matches!(&head[before..], b"\r\n" | b"\n") {
             break;
         }
     }
-    let mut lines = head.lines();
-    let mut first = lines.next().unwrap_or("").split_whitespace();
-    let method = first.next().unwrap_or("").to_string();
-    let path = first.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
-    let mut len = 0usize;
-    let mut auth = None;
-    let mut origin = None;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else { continue };
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "content-length" => len = value.parse().unwrap_or(0),
-            "authorization" => auth = Some(value.to_string()),
-            "origin" => origin = Some(value.to_string()),
-            _ => {}
-        }
-    }
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    req.parse(&head)?;
+    let header = |name: &str| {
+        req.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .and_then(|h| std::str::from_utf8(h.value).ok())
+            .map(|v| v.trim().to_string())
+    };
+    let len: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (auth, origin) = (header("authorization"), header("origin"));
+    let method = req.method.unwrap_or("").to_string();
+    let path = req.path.unwrap_or("").split('?').next().unwrap_or("").to_string();
     if len > MAX_BODY {
         anyhow::bail!("body too large");
     }
@@ -117,7 +108,7 @@ async fn answer(
     }
     let route = req.path.strip_prefix(base).unwrap_or(&req.path).to_string();
     let bearer = req.auth.as_deref().and_then(|a| a.strip_prefix("Bearer "));
-    let keyed: Vec<&Served> = serving
+    let keyed: Vec<&Shop> = serving
         .shops
         .iter()
         .filter(|s| s.key.is_empty() || bearer == Some(s.key.as_str()))
@@ -156,13 +147,13 @@ async fn answer(
         Proto::Responses => responses_prompt(&body),
     };
     let (reply, said) = mpsc::unbounded_channel();
-    let asked = Prompt {
+    let question = Question {
+        key: String::new(),
         model: wanted.clone(),
         from: from.unwrap_or_else(|| "prompter".into()),
         prompt,
-        reply,
     };
-    if serving.prompts.send(asked).is_err() {
+    if serving.prompts.send((question, reply)).is_err() {
         return send_json(&mut wr, 503, &error("unavailable", "wryme is closing")).await;
     }
     let stream = body["stream"].as_bool().unwrap_or(false);
@@ -262,19 +253,7 @@ async fn send_json(wr: &mut OwnedWriteHalf, status: u16, body: &Value) -> anyhow
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
-}
-
-fn token() -> String {
-    format!("{:x}{:x}", now(), std::process::id())
-        + &format!("{:06x}", rand_bits() & 0xff_ffff)
-}
-
-fn rand_bits() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u64(chrono::Utc::now().timestamp_subsec_nanos() as u64);
-    h.finish()
+    crate::platform::unix_secs() as i64
 }
 
 fn error(code: &str, message: &str) -> Value {
@@ -351,7 +330,7 @@ struct Out {
 
 impl Out {
     fn new(proto: Proto, model: String, created: i64) -> Self {
-        let t = token();
+        let t = format!("{:x}{}", now(), crate::windows::mint());
         let id = match proto {
             Proto::Chat => format!("chatcmpl-{t}"),
             Proto::Responses => format!("resp_{t}"),

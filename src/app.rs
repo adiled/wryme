@@ -106,6 +106,26 @@ pub struct App {
     last_stream_was_heart: bool,
 }
 
+impl Message {
+    pub fn plain(role: Role, content: String) -> Self {
+        Self {
+            role,
+            content,
+            images: Vec::new(),
+            guest: None,
+            brain: String::new(),
+            heart: String::new(),
+            streaming: false,
+            waiting: false,
+            timestamp: String::new(),
+            phase: Phase::Streaming,
+            current_tool: None,
+            turn_id: 0,
+            tool_events: Vec::new(),
+        }
+    }
+}
+
 fn api_tool_call(ev: &ToolEvent) -> ApiToolCall {
     ApiToolCall {
         id: ev.call_id.clone(),
@@ -350,13 +370,13 @@ impl App {
     pub fn hear(&mut self, heard: crate::ask::Inbound, reply: &crate::ask::Reply, head_empty: bool) {
         use crate::ask::{Inbound, State};
         match heard {
-            Inbound::Ask { key, model, from, prompt } => {
-                let asked = crate::ask::Asked { key, model, from, prompt, reply: reply.clone() };
-                self.take_ask(asked, head_empty || self.being().is_some());
+            Inbound::Ask(question) => {
+                let head_empty = head_empty || self.being().is_some();
+                self.take_ask(question, reply.clone(), head_empty);
             }
-            Inbound::Taken(key) => self.asks.retain(|a| a.key != key),
+            Inbound::Taken(key) => self.asks.retain(|a| a.question.key != key),
             Inbound::Gone(key) => {
-                for a in self.asks.iter_mut().filter(|a| a.key == key && a.is_open()) {
+                for a in self.asks.iter_mut().filter(|a| a.question.key == key && a.is_open()) {
                     a.state = State::Gone;
                 }
             }
@@ -364,10 +384,10 @@ impl App {
         self.settle_focus();
     }
 
-    pub fn take_ask(&mut self, asked: crate::ask::Asked, head_empty: bool) {
+    pub fn take_ask(&mut self, question: crate::ask::Question, reply: crate::ask::Reply, head_empty: bool) {
         let id = self.asks.last().map_or(1, |a| a.id + 1);
         let at = self.messages.len();
-        self.asks.push(crate::ask::Ask::new(id, at, now_hhmm(), asked));
+        self.asks.push(crate::ask::Ask::new(id, at, now_hhmm(), question, reply));
         if self.focus.is_none() && head_empty {
             self.focus = Some(id);
         }
@@ -397,13 +417,6 @@ impl App {
         turns.extend(self.asks.iter().filter(|a| a.is_open()).map(|a| Some(a.id)));
         let at = turns.iter().position(|t| *t == self.focus).unwrap_or(0);
         self.focus = turns[(at + 1) % turns.len()];
-    }
-
-    pub fn check_asks(&mut self) {
-        for a in &mut self.asks {
-            a.check();
-        }
-        self.settle_focus();
     }
 
     pub fn push_guest(&mut self, note: crate::windows::Note) {
@@ -786,27 +799,24 @@ mod tests {
         app
     }
 
-    fn asked(prompt: &str) -> (crate::ask::Asked, tokio::sync::mpsc::UnboundedReceiver<(String, crate::ask::Said)>) {
+    fn ask_in(app: &mut App, prompt: &str, head_empty: bool) -> tokio::sync::mpsc::UnboundedReceiver<(String, crate::ask::Said)> {
         let (reply, rx) = tokio::sync::mpsc::unbounded_channel();
-        let asked = crate::ask::Asked {
+        let question = crate::ask::Question {
             key: format!("k-{prompt}"),
             model: "human".into(),
             from: "planner".into(),
             prompt: prompt.into(),
-            reply,
         };
-        (asked, rx)
+        app.take_ask(question, reply, head_empty);
+        rx
     }
 
     #[test]
     fn an_ask_takes_the_cursor_only_from_an_empty_head() {
         let mut app = test_app();
-        let (a, _ra) = asked("one?");
-        app.take_ask(a, false);
+        let _ra = ask_in(&mut app, "one?", false);
         assert_eq!(app.focus, None);
-        let (b, _rb) = asked("two?");
-        app.focus = None;
-        app.take_ask(b, true);
+        let _rb = ask_in(&mut app, "two?", true);
         assert_eq!(app.focus, Some(2));
         assert_eq!(app.open_asks(), 2);
     }
@@ -814,10 +824,8 @@ mod tests {
     #[test]
     fn tab_walks_the_open_turns_and_an_answer_moves_on() {
         let mut app = test_app();
-        let (a, _ra) = asked("one?");
-        let (b, _rb) = asked("two?");
-        app.take_ask(a, true);
-        app.take_ask(b, true);
+        let _ra = ask_in(&mut app, "one?", true);
+        let _rb = ask_in(&mut app, "two?", true);
         assert_eq!(app.focus, Some(1));
         app.cycle_focus();
         assert_eq!(app.focus, Some(2));
@@ -854,11 +862,13 @@ mod tests {
         let mut app = test_app();
         being_human(&mut app);
         let (reply, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let heard = |key: &str| crate::ask::Inbound::Ask {
-            key: key.into(),
-            model: "human".into(),
-            from: "planner".into(),
-            prompt: "hi?".into(),
+        let heard = |key: &str| {
+            crate::ask::Inbound::Ask(crate::ask::Question {
+                key: key.into(),
+                model: "human".into(),
+                from: "planner".into(),
+                prompt: "hi?".into(),
+            })
         };
         app.hear(heard("a1"), &reply, false);
         app.hear(heard("a2"), &reply, false);
@@ -875,10 +885,8 @@ mod tests {
     fn tab_skips_the_head_while_being_a_model_with_asks_open() {
         let mut app = test_app();
         being_human(&mut app);
-        let (a, _ra) = asked("one?");
-        let (b, _rb) = asked("two?");
-        app.take_ask(a, true);
-        app.take_ask(b, true);
+        let _ra = ask_in(&mut app, "one?", true);
+        let _rb = ask_in(&mut app, "two?", true);
         app.cycle_focus();
         assert_eq!(app.focus, Some(2));
         app.cycle_focus();
@@ -889,8 +897,7 @@ mod tests {
     fn asks_stay_off_the_station_wire() {
         let mut app = test_app();
         app.push_user("hi".into(), vec![]);
-        let (a, _ra) = asked("one?");
-        app.take_ask(a, true);
+        let _ra = ask_in(&mut app, "one?", true);
         assert_eq!(app.asks[0].at, 1);
         assert_eq!(app.api_messages().iter().filter(|m| m.role == "user").count(), 1);
         assert_eq!(app.wire_for_turn().tail_n, 1);

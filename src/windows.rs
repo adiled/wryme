@@ -301,16 +301,11 @@ fn inbound(line: &str, guests: &Guests, hears: &Hears) {
 #[cfg(unix)]
 fn heard(v: &serde_json::Value) -> Option<crate::ask::Inbound> {
     use crate::ask::Inbound;
-    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
     if let Some(a) = v.get("ask") {
-        return Some(Inbound::Ask {
-            key: text(a, "key")?,
-            model: text(a, "model")?,
-            from: text(a, "from").unwrap_or_default(),
-            prompt: text(a, "prompt").unwrap_or_default(),
-        });
+        return serde_json::from_value(a.clone()).ok().map(Inbound::Ask);
     }
-    text(v, "taken").map(Inbound::Taken).or_else(|| text(v, "gone").map(Inbound::Gone))
+    let key = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    key("taken").map(Inbound::Taken).or_else(|| key("gone").map(Inbound::Gone))
 }
 
 #[cfg(not(any(unix, target_arch = "wasm32")))]
@@ -432,7 +427,12 @@ mod tests {
         inbound(r#"{"gone":"a4"}"#, &tx, &hears);
         assert_eq!(
             heard.try_recv().unwrap(),
-            Inbound::Ask { key: "a3".into(), model: "human".into(), from: "planner".into(), prompt: "hi?".into() }
+            Inbound::Ask(crate::ask::Question {
+                key: "a3".into(),
+                model: "human".into(),
+                from: "planner".into(),
+                prompt: "hi?".into(),
+            })
         );
         assert_eq!(heard.try_recv().unwrap(), Inbound::Taken("a3".into()));
         assert_eq!(heard.try_recv().unwrap(), Inbound::Gone("a4".into()));
